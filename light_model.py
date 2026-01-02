@@ -30,12 +30,12 @@ CELL_HEIGHT = IMG_HEIGHT // GRID_SIZE
 CELL_WIDTH = IMG_WIDTH // GRID_SIZE
 NUM_ANCHORS = 4
 BATCH_SIZE = 8
-EPOCHS = 60
-LEARNING_RATE = 0.0002
+EPOCHS = 80
+LEARNING_RATE = 0.0001 
 IOU_THRESHOLD_EVAL = 0.25 
-IOU_THRESHOLD_NMS = 0.2   # aggresive NMS 
-CONF_THRESHOLD = 0.5 # 0.75 reduced for testing
-MAX_SAMPLES = 43016 # Total Lisa Traffic Light Dataset samples (43016 total)
+IOU_THRESHOLD_NMS = 0.35   # aggresive NMS 
+CONF_THRESHOLD = 0.6 # 0.75 reduced for testing
+MAX_SAMPLES = 43016 # Total Lisa Traffic Light Dataset samples (43016 total based on dataset ninja)
 
 # Dataset paths
 DATASET_ROOT = "LISA Traffic Light Dataset"
@@ -44,29 +44,70 @@ ANNOTATIONS_ROOT = os.path.join(DATASET_ROOT, "Annotations", "Annotations")
 # Global anchor boxes (will be computed dynamically)
 ANCHORS = None
 
-def apply_ov2640_color_calibration(image, add_noise=True):
-    """Apply color calibration to match OV2640 camera characteristics."""
+CONTINUE_FROM_CHECKPOINT = False  # Cambiar a True cuando quieras continuar
+CHECKPOINT_PATH = 'best_detection_model.h5'
+INITIAL_EPOCH = 0  # ← Ajustar a tu época actual si CONTINUE_FROM_CHECKPOINT es True
+
+def apply_realistic_camera_augmentation(image, add_noise=True):
+    """
+    Apply realistic camera augmentation that covers various lighting/color conditions
+    This helps the model be robust to color shifts from OV2640
+    """
+    # Ensure input is uint8
+    if image.dtype != np.uint8:
+        image = np.clip(image, 0, 255).astype(np.uint8)
+    
     image = image.astype(np.float32) / 255.0
-
-    hsv = cv2.cvtColor(image, cv2.COLOR_RGB2HSV)
-    hsv[:, :, 1] = hsv[:, :, 1] * 0.9  # Reduce saturation
-    hsv[:, :, 2] = np.clip(hsv[:, :, 2] * 1.1, 0, 1)  # Increase brightness
-    image = cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB)
-
-    # Warmer tone
-    color_matrix = np.array([
-        [1.05, 0.00, 0.00],
-        [0.00, 0.98, 0.00],
-        [0.00, 0.00, 0.92]
-    ])
-    image = np.dot(image, color_matrix.T)
-    image = np.clip(image, 0, 1)
-
-    # Add sensor noise only when requested
-    if add_noise:
-        noise = np.random.normal(0, 0.01, image.shape)
+    
+    # Random exposure adjustment (simulates under/over exposure)
+    if random.random() < 0.6:
+        gamma = random.uniform(0.6, 2.0)
+        image = np.power(image, 1.0 / gamma)
+    
+    # Random white balance shift
+    if random.random() < 0.7:
+        r_shift = random.uniform(0.85, 1.15)
+        g_shift = random.uniform(0.85, 1.15) 
+        b_shift = random.uniform(0.85, 1.15)
+        
+        color_matrix = np.array([
+            [r_shift, 0.00, 0.00],
+            [0.00, g_shift, 0.00],
+            [0.00, 0.00, b_shift]
+        ], dtype=np.float32)  # ← Added dtype
+        image = np.dot(image, color_matrix.T)
+        image = np.clip(image, 0, 1)
+    
+    # HSV augmentation
+    if random.random() < 0.5:
+        # Convert to uint8 first for OpenCV
+        image_uint8 = (image * 255).astype(np.uint8)
+        hsv = cv2.cvtColor(image_uint8, cv2.COLOR_RGB2HSV).astype(np.float32) / 255.0
+        
+        hsv[:, :, 1] = np.clip(hsv[:, :, 1] * random.uniform(0.7, 1.3), 0, 1)
+        hsv[:, :, 2] = np.clip(hsv[:, :, 2] * random.uniform(0.8, 1.2), 0, 1)
+        
+        if random.random() < 0.3:
+            hue_shift = random.uniform(-0.05, 0.05)
+            hsv[:, :, 0] = np.mod(hsv[:, :, 0] + hue_shift, 1.0)
+        
+        # Convert back
+        hsv_uint8 = (hsv * 255).astype(np.uint8)
+        image = cv2.cvtColor(hsv_uint8, cv2.COLOR_HSV2RGB).astype(np.float32) / 255.0
+    
+    # Add sensor noise
+    if add_noise and random.random() < 0.5:
+        noise_level = random.uniform(0.005, 0.02)
+        noise = np.random.normal(0, noise_level, image.shape).astype(np.float32)
         image = np.clip(image + noise, 0, 1)
-
+    
+    # Random blur
+    if random.random() < 0.3:
+        k = random.choice([3, 5])
+        image_uint8 = (image * 255).astype(np.uint8)
+        image_uint8 = cv2.GaussianBlur(image_uint8, (k, k), 0)
+        image = image_uint8.astype(np.float32) / 255.0
+    
     return (image * 255).astype(np.uint8)
 
 class DetectionPreview(keras.callbacks.Callback):
@@ -125,6 +166,8 @@ class MAPCallback(keras.callbacks.Callback):
             results.append({
                 'filename': item['filename'],
                 'boxes': boxes,
+                'ground_truth_count': len(item['boxes']), 
+                'predicted_count': len(boxes),              
                 'gt_boxes': item['boxes'],
                 'orig_w': item['orig_w'],
                 'orig_h': item['orig_h']
@@ -309,10 +352,16 @@ class LISADetectionDataLoader:
             print(f"  Anchor {i}: [{w_px:.1f}px, {h_px:.1f}px]")
     
     def load_dataset(self):
-        """Load all annotations from dataset - NO SPLIT, just load everything"""
+        """
+        Load dataset with PROPER sequence-aware splitting
+        Key principle: entire video clips stay together in one split
+        """
         all_data = []
         
-        # Training data - day
+        # Track which clip each sample belongs to
+        clip_to_samples = {}
+        
+        # === DAY TRAINING CLIPS ===
         day_train_path = os.path.join(self.annotations_root, "dayTrain")
         if os.path.exists(day_train_path):
             for clip in os.listdir(day_train_path):
@@ -322,15 +371,21 @@ class LISADetectionDataLoader:
                     if os.path.exists(bulb_csv):
                         annotations = self.parse_annotations(bulb_csv)
                         img_dir = os.path.join(self.dataset_root, "dayTrain", "dayTrain", clip, "frames")
+                        
+                        clip_id = f"dayTrain/{clip}"
+                        clip_to_samples[clip_id] = []
+                        
                         for filename, boxes in annotations.items():
-                            all_data.append({
+                            sample = {
                                 'filename': filename,
                                 'img_dir': img_dir,
-                                'boxes': boxes
-                                # ← REMOVED 'split': 'train'
-                            })
+                                'boxes': boxes,
+                                'clip_id': clip_id  # Track source clip
+                            }
+                            all_data.append(sample)
+                            clip_to_samples[clip_id].append(sample)
         
-        # Training data - night
+        # === NIGHT TRAINING CLIPS ===
         night_train_path = os.path.join(self.annotations_root, "nightTrain")
         if os.path.exists(night_train_path):
             for clip in os.listdir(night_train_path):
@@ -340,38 +395,89 @@ class LISADetectionDataLoader:
                     if os.path.exists(bulb_csv):
                         annotations = self.parse_annotations(bulb_csv)
                         img_dir = os.path.join(self.dataset_root, "nightTrain", "nightTrain", clip, "frames")
+                        
+                        clip_id = f"nightTrain/{clip}"
+                        clip_to_samples[clip_id] = []
+                        
                         for filename, boxes in annotations.items():
-                            all_data.append({
+                            sample = {
                                 'filename': filename,
                                 'img_dir': img_dir,
-                                'boxes': boxes
-                                # ← REMOVED 'split': 'train'
-                            })
+                                'boxes': boxes,
+                                'clip_id': clip_id
+                            }
+                            all_data.append(sample)
+                            clip_to_samples[clip_id].append(sample)
         
-        # Test sequences - NOW INCLUDED IN TRAINING!
-        for seq in ['daySequence1', 'daySequence2', 'nightSequence1', 'nightSequence2']:
+        # === TEST SEQUENCES (HELD OUT) ===
+        test_clips = {}
+        for seq in ['daySequence1', 'daySequence2', 'nightSequence1', 'nightSequence2',
+                    'sample-dayClip6', 'sample-nightClip1']:
             seq_path = os.path.join(self.annotations_root, seq)
             if os.path.exists(seq_path):
                 bulb_csv = os.path.join(seq_path, "frameAnnotationsBULB.csv")
                 if os.path.exists(bulb_csv):
                     annotations = self.parse_annotations(bulb_csv)
                     img_dir = os.path.join(self.dataset_root, seq, seq, "frames")
+                    
+                    clip_id = f"test/{seq}"
+                    test_clips[clip_id] = []
+                    
                     for filename, boxes in annotations.items():
-                        all_data.append({
+                        sample = {
                             'filename': filename,
                             'img_dir': img_dir,
-                            'boxes': boxes
-                            # ← REMOVED 'split': 'test'
-                        })
-
-        # Compute optimal anchors from ALL data
-        self.compute_optimal_anchors(all_data)
+                            'boxes': boxes,
+                            'clip_id': clip_id,
+                            'split': 'test'  # Mark as test
+                        }
+                        test_clips[clip_id].append(sample)
         
-        # Set global ANCHORS variable
+        # === COMPUTE ANCHORS FROM TRAINING DATA ONLY ===
+        print(f"\n[Computing anchors from {len(all_data)} training samples...]")
+        self.compute_optimal_anchors(all_data)
         global ANCHORS
         ANCHORS = self.anchors
-
-        return all_data
+        
+        # === SPLIT TRAINING CLIPS INTO TRAIN/VAL ===
+        # Key: split by CLIP, not by individual frames
+        clip_ids = list(clip_to_samples.keys())
+        
+        # Shuffle clips (not frames!)
+        random.seed(42)
+        random.shuffle(clip_ids)
+        
+        # 85% train, 15% val (by number of clips)
+        split_idx = int(0.85 * len(clip_ids))
+        train_clip_ids = clip_ids[:split_idx]
+        val_clip_ids = clip_ids[split_idx:]
+        
+        # Gather samples by clip assignment
+        train_samples = []
+        for clip_id in train_clip_ids:
+            train_samples.extend(clip_to_samples[clip_id])
+        
+        val_samples = []
+        for clip_id in val_clip_ids:
+            val_samples.extend(clip_to_samples[clip_id])
+        
+        # Test samples
+        test_samples = []
+        for clip_id, samples in test_clips.items():
+            test_samples.extend(samples)
+        
+        print(f"\n{'='*80}")
+        print("SEQUENCE-AWARE DATASET SPLIT")
+        print(f"{'='*80}")
+        print(f"Train clips: {len(train_clip_ids)} → {len(train_samples)} frames")
+        print(f"Val clips:   {len(val_clip_ids)} → {len(val_samples)} frames")
+        print(f"Test clips:  {len(test_clips)} → {len(test_samples)} frames")
+        print(f"\nTrain clips: {', '.join(train_clip_ids[:5])}...")
+        print(f"Val clips:   {', '.join(val_clip_ids[:3])}...")
+        print(f"Test clips:  {', '.join(test_clips.keys())}")
+        print(f"{'='*80}\n")
+        
+        return train_samples, val_samples, test_samples
     
     def encode_ground_truth(self, boxes, img_width, img_height):
         """YOLO-style anchor-based encoding"""
@@ -442,8 +548,9 @@ class LISADetectionDataLoader:
         img = cv2.resize(img, (IMG_WIDTH, IMG_HEIGHT))
 
         if apply_calibration:
-            img = apply_ov2640_color_calibration(img, add_noise=True)
-            
+            # img = apply_ov2640_color_calibration(img, add_noise=True)
+            img = apply_realistic_camera_augmentation(img)
+
             # Random brightness jitter
             if random.random() < 0.5:
                 factor = 1.0 + np.random.uniform(-0.2, 0.2)
@@ -638,41 +745,116 @@ def create_detection_model(num_classes):
 
     return keras.Model(inputs, outputs)
 
-# Funcion alternativa para la pérdida con focal loss y pesos ajustados   
+def compute_giou_loss(box_true, box_pred, anchors, obj_mask, epsilon=1e-7):
+    """
+    Correctly compute GIoU loss in YOLO format
+    
+    Args:
+        box_true: [batch, grid_h, grid_w, anchors, 4] - YOLO format [tx, ty, tw, th]
+        box_pred: [batch, grid_h, grid_w, anchors, 4] - YOLO format [tx, ty, tw, th]
+        anchors: [num_anchors, 2] - anchor dimensions as image fractions [w, h]
+        obj_mask: [batch, grid_h, grid_w, anchors, 1] - 1 where objects exist
+    """
+    # Extract components
+    tx_true, ty_true = box_true[..., 0:1], box_true[..., 1:2]
+    tw_true, th_true = box_true[..., 2:3], box_true[..., 3:4]
+    
+    tx_pred, ty_pred = box_pred[..., 0:1], box_pred[..., 1:2]
+    tw_pred, th_pred = box_pred[..., 2:3], box_pred[..., 3:4]
+    
+    # Convert to absolute coordinates (image fractions)
+    # CRITICAL: Account for grid position properly
+    
+    # Get grid coordinates
+    batch_size = tf.shape(box_true)[0]
+    grid_h = tf.shape(box_true)[1]
+    grid_w = tf.shape(box_true)[2]
+    num_anchors = tf.shape(box_true)[3]
+    
+    # Create grid offset tensors
+    grid_x = tf.range(grid_w, dtype=tf.float32)
+    grid_y = tf.range(grid_h, dtype=tf.float32)
+    grid_x, grid_y = tf.meshgrid(grid_x, grid_y)
+    grid_x = tf.reshape(grid_x, [1, grid_h, grid_w, 1, 1])
+    grid_y = tf.reshape(grid_y, [1, grid_h, grid_w, 1, 1])
+    
+    # Convert to image-space coordinates [0, 1]
+    # x_center = (grid_x + tx) / grid_w
+    x_center_true = (grid_x + tx_true) / tf.cast(grid_w, tf.float32)
+    y_center_true = (grid_y + ty_true) / tf.cast(grid_h, tf.float32)
+    x_center_pred = (grid_x + tx_pred) / tf.cast(grid_w, tf.float32)
+    y_center_pred = (grid_y + ty_pred) / tf.cast(grid_h, tf.float32)
+    
+    # Convert width/height from log-space
+    # Expand anchors to match shape
+    anchor_w = tf.reshape(tf.constant(anchors[:, 0], dtype=tf.float32), [1, 1, 1, num_anchors, 1])
+    anchor_h = tf.reshape(tf.constant(anchors[:, 1], dtype=tf.float32), [1, 1, 1, num_anchors, 1])
+    
+    w_true = anchor_w * tf.exp(tw_true)
+    h_true = anchor_h * tf.exp(th_true)
+    w_pred = anchor_w * tf.exp(tw_pred)
+    h_pred = anchor_h * tf.exp(th_pred)
+    
+    # Convert to corner coordinates [x1, y1, x2, y2]
+    x1_true = x_center_true - w_true / 2
+    y1_true = y_center_true - h_true / 2
+    x2_true = x_center_true + w_true / 2
+    y2_true = y_center_true + h_true / 2
+    
+    x1_pred = x_center_pred - w_pred / 2
+    y1_pred = y_center_pred - h_pred / 2
+    x2_pred = x_center_pred + w_pred / 2
+    y2_pred = y_center_pred + h_pred / 2
+    
+    # Compute intersection
+    xi1 = tf.maximum(x1_true, x1_pred)
+    yi1 = tf.maximum(y1_true, y1_pred)
+    xi2 = tf.minimum(x2_true, x2_pred)
+    yi2 = tf.minimum(y2_true, y2_pred)
+    
+    inter_w = tf.maximum(0.0, xi2 - xi1)
+    inter_h = tf.maximum(0.0, yi2 - yi1)
+    inter_area = inter_w * inter_h
+    
+    # Compute union
+    area_true = w_true * h_true
+    area_pred = w_pred * h_pred
+    union_area = area_true + area_pred - inter_area
+    
+    # IoU
+    iou = inter_area / (union_area + epsilon)
+    
+    # Compute enclosing box (for GIoU)
+    xc1 = tf.minimum(x1_true, x1_pred)
+    yc1 = tf.minimum(y1_true, y1_pred)
+    xc2 = tf.maximum(x2_true, x2_pred)
+    yc2 = tf.maximum(y2_true, y2_pred)
+    
+    enclose_w = xc2 - xc1
+    enclose_h = yc2 - yc1
+    enclose_area = enclose_w * enclose_h
+    
+    # GIoU
+    giou = iou - (enclose_area - union_area) / (enclose_area + epsilon)
+    
+    # GIoU loss (1 - GIoU), masked by objectness
+    giou_loss = obj_mask * (1.0 - giou)
+    giou_loss = tf.reduce_sum(giou_loss) / (tf.reduce_sum(obj_mask) + epsilon)
+    
+    return giou_loss, iou
+
 def detection_loss(y_true, y_pred):
-    """
-    FINAL v4: Prioriza localización sobre clasificación
-    Basado en diagnóstico: IoU<0.3 en 96.5% es el problema principal
-    """
     epsilon = 1e-7
     
-    # ============================================
-    # CLASS WEIGHTS: Dinámicos basados en DATASET COMPLETO
-    # ============================================
-    # CRITICAL: Usa conteos del dataset COMPLETO, no del split
-    # Estos son los conteos reales de LISA según DatasetNinja
+    # Balanced class weights (keep from original)
     class_counts = np.array([93960, 4966, 88892, 25484, 5419, 701])
-    
     total = class_counts.sum()
-    
-    # Inverse frequency
     raw_weights = total / (len(class_counts) * class_counts + 1.0)
-    
-    # Sqrt smoothing (CRITICAL para evitar extremos)
-    raw_weights = np.sqrt(raw_weights)
-    
-    # Extra smoothing: clip máximo a 3x el mínimo
-    # Esto evita que warningLeft domine completamente
-    min_weight = raw_weights.min()
-    max_allowed = min_weight * 3.0
-    raw_weights = np.clip(raw_weights, min_weight, max_allowed)
-    
-    # Normalize to mean=1
+    # raw_weights = np.power(raw_weights) # less aggressive smoothing
+    raw_weights = np.power(raw_weights, 0.8) #aggressive smoothing
     class_weights = tf.constant(raw_weights / raw_weights.mean(), dtype=tf.float32)
     
-    # ============================================
-    # PARSE TENSORS
-    # ============================================
+    # Parse tensors
     obj_true = y_true[..., 0:1]
     box_true = y_true[..., 1:5]
     cls_true = y_true[..., 5:]
@@ -688,127 +870,123 @@ def detection_loss(y_true, y_pred):
     noobj_mask = 1 - obj_true
     
     # ============================================
-    # 1. OBJECTNESS LOSS - Con Focal Loss
+    # 1. OBJECTNESS LOSS - Increased weight
     # ============================================
     obj_pred_clipped = tf.clip_by_value(obj_pred, epsilon, 1 - epsilon)
     obj_bce = -(obj_true * tf.math.log(obj_pred_clipped) + 
                 (1 - obj_true) * tf.math.log(1 - obj_pred_clipped))
     
-    # Focal loss (reduce peso de ejemplos fáciles)
-    gamma_obj = 2.0
-    pt_obj = tf.where(obj_true > 0.5, obj_pred, 1 - obj_pred)
-    focal_weight_obj = tf.pow(1 - pt_obj, gamma_obj)
-    
-    # Balanceo pos/neg
-    obj_loss = obj_mask * obj_bce * focal_weight_obj * 5.0
-    noobj_loss = noobj_mask * obj_bce * focal_weight_obj * 0.5
+    obj_loss = obj_mask * obj_bce * 6.0  # Increased from 5.0
+    noobj_loss = noobj_mask * obj_bce * 0.5
     objectness_loss = tf.reduce_mean(obj_loss + noobj_loss)
     
     # ============================================
-    # 2. BOX REGRESSION - Smooth L1 (mejor que MSE)
+    # 2. BOX REGRESSION - Slightly reduced
     # ============================================
     position_diff = box_true[..., :2] - box_pred[..., :2]
     size_diff = box_true[..., 2:] - box_pred[..., 2:]
     
-    def smooth_l1(diff):
-        abs_diff = tf.abs(diff)
-        return tf.where(
-            abs_diff < 1.0,
-            0.5 * tf.square(diff),
-            abs_diff - 0.5
-        )
+    position_loss = tf.reduce_sum(tf.square(position_diff), axis=-1, keepdims=True)
+    size_loss = tf.reduce_sum(tf.square(size_diff), axis=-1, keepdims=True)
     
-    position_loss = tf.reduce_sum(smooth_l1(position_diff), axis=-1, keepdims=True)
-    size_loss = tf.reduce_sum(smooth_l1(size_diff), axis=-1, keepdims=True)
-    
-    # Peso extra a posición (tu problema principal)
-    box_loss = obj_mask * (3.0 * position_loss + 1.0 * size_loss)
-    box_loss = tf.reduce_sum(box_loss) / (tf.reduce_sum(obj_mask) + epsilon)
+    size_mse = obj_mask * (2.0 * position_loss + 3.0 * size_loss)
+    box_loss = tf.reduce_sum(size_mse) / (tf.reduce_sum(obj_mask) + epsilon)
     
     # ============================================
-    # 3. CLASSIFICATION - Focal Loss + Label Smoothing
+    # 3. SIZE CONSISTENCY LOSS - Reduced
     # ============================================
-    # Label smoothing (del código 0.41)
+    tw_pred = box_pred[..., 2:3]
+    th_pred = box_pred[..., 3:4]
+    
+    size_penalty_w = tf.maximum(0.0, tw_pred - 2.0)
+    size_penalty_h = tf.maximum(0.0, th_pred - 2.0)
+    size_consistency = obj_mask * (size_penalty_w + size_penalty_h)
+    size_consistency_loss = tf.reduce_sum(size_consistency) / (tf.reduce_sum(obj_mask) + epsilon)
+    
+    # ============================================
+    # 4. ASPECT RATIO LOSS - Reduced
+    # ============================================
+    aspect_diff = tf.abs(tw_pred - th_pred)
+    aspect_penalty = tf.maximum(0.0, aspect_diff - 0.7)
+    aspect_loss = obj_mask * aspect_penalty
+    aspect_loss = tf.reduce_sum(aspect_loss) / (tf.reduce_sum(obj_mask) + epsilon)
+    
+    # ============================================
+    # 5. CLASSIFICATION LOSS - MASSIVELY INCREASED
+    # ============================================
     smoothing = 0.05
     cls_true_smooth = cls_true * (1 - smoothing) + smoothing / 6.0
     
-    # Softmax (numerically stable)
     logits_max = tf.reduce_max(cls_pred_logits, axis=-1, keepdims=True)
     logits_stable = cls_pred_logits - logits_max
     exp_logits = tf.exp(logits_stable)
     sum_exp = tf.reduce_sum(exp_logits, axis=-1, keepdims=True)
-    
-    probs = exp_logits / (sum_exp + epsilon)
     log_probs = logits_stable - tf.math.log(sum_exp + epsilon)
     
-    # Focal loss
-    gamma_cls = 2.0
-    pt_cls = tf.reduce_sum(cls_true * probs, axis=-1, keepdims=True)
-    focal_weight_cls = tf.pow(1 - pt_cls, gamma_cls)
+    cls_loss_raw = -tf.reduce_sum(cls_true_smooth * log_probs, axis=-1, keepdims=True)
     
-    # Cross-entropy con class weights
-    cls_ce_per_class = -cls_true_smooth * log_probs
-    weighted_ce = cls_ce_per_class * tf.reshape(class_weights, [1, 1, 1, 1, -1])
+    cls_true_idx = tf.argmax(cls_true, axis=-1)
+    weights_per_sample = tf.gather(class_weights, cls_true_idx)
+    weights_per_sample = tf.expand_dims(weights_per_sample, axis=-1)
     
-    cls_loss_raw = tf.reduce_sum(weighted_ce, axis=-1, keepdims=True)
-    cls_loss = obj_mask * cls_loss_raw * focal_weight_cls
+    cls_loss = obj_mask * cls_loss_raw * weights_per_sample
     cls_loss = tf.reduce_sum(cls_loss) / (tf.reduce_sum(obj_mask) + epsilon)
     
     # ============================================
-    # 4. DIVERSITY LOSS (del código 0.41)
+    # 6. DIVERSITY LOSS
     # ============================================
-    # Evita que todas las predicciones colapsen a una clase
+    probs = exp_logits / (sum_exp + epsilon)
     cls_pred_mean = tf.reduce_mean(probs, axis=[0, 1, 2])
     target_dist = tf.ones_like(cls_pred_mean) / 6.0
     diversity_loss = tf.reduce_mean(tf.square(cls_pred_mean - target_dist))
     
     # ============================================
-    # 5. CLASS-AWARE OBJECTNESS PENALTY
+    # TOTAL LOSS - REBALANCED FOR CLASSIFICATION
     # ============================================
-    # Penaliza alta confianza con clasificación incorrecta
-    cls_pred_idx = tf.argmax(probs, axis=-1)
-    cls_true_idx = tf.argmax(cls_true, axis=-1)
-    class_mismatch = tf.cast(tf.not_equal(cls_pred_idx, cls_true_idx), tf.float32)
-    class_mismatch = tf.expand_dims(class_mismatch, axis=-1)
-    
-    cls_confidence = tf.reduce_max(probs, axis=-1, keepdims=True)
-    confident_wrong = class_mismatch * tf.cast(cls_confidence > 0.6, tf.float32)
-    
-    class_obj_penalty = obj_pred * confident_wrong * obj_mask
-    class_obj_loss = tf.reduce_mean(class_obj_penalty)
-    
-    # ============================================
-    # 6. BACKGROUND SUPPRESSION
-    # ============================================
-    # Penaliza alta confianza en celdas sin objetos
-    high_conf_background = noobj_mask * obj_pred * tf.cast(obj_pred > 0.5, tf.float32)
-    background_penalty = tf.reduce_mean(high_conf_background)
-    
-    # ============================================
-    # TOTAL LOSS - BALANCEADO CUIDADOSAMENTE
-    # ============================================
-    # Pesos ajustados para evitar colapso:
-    # - box_loss reducido de 10.0 → 6.0
-    # - cls_loss reducido de 5.0 → 4.0
-    # - Mantiene diversity_loss del código 0.41
+    # Best for classification improvement
     total_loss = (
-        6.0 * box_loss +           # Localización (reducido para estabilidad)
-        2.0 * objectness_loss +     # Detección
-        4.0 * cls_loss +            # Clasificación (reducido)
-        0.5 * diversity_loss +      # Del código 0.41
-        1.0 * class_obj_loss +      # Consistencia (reducido de 2.0)
-        0.3 * background_penalty    # Limpieza
+        3.0 * box_loss +              # Muy reducido
+        1.5 * size_consistency_loss +  # Muy reducido
+        0.5 * aspect_loss +
+        4.0 * objectness_loss +        # Aumentado
+        12.0 * cls_loss +              # Aumentado
+        0.5 * diversity_loss
     )
+    # Best for mAP improvement
+    # total_loss = (
+    #     4.0 * box_loss +              # Reduced from 5.0
+    #     2.0 * size_consistency_loss +  # Reduced from 3.0
+    #     0.5 * aspect_loss +            # Reduced from 1.0
+    #     3.0 * objectness_loss +        # Increased from 2.0
+    #     7.0 * cls_loss +               # INCREASED from 3.0 
+    #     0.5 * diversity_loss
+    # )
     
     return total_loss
-    
+# Funcion alternativa para la pérdida con focal loss y pesos ajustados   
 # def detection_loss(y_true, y_pred):
 #     """
-#     Detection loss using focal loss for BOTH objectness AND classification
+#     Optimal loss combining:
+#     - Plain objectness BCE (stable)
+#     - GIoU loss (key improvement from Code 3, properly implemented)
+#     - Softmax classification (from Code 1)
+#     - Diversity regularization (from Code 1)
+    
+#     Removes:
+#     - Focal loss (adds complexity, marginal benefit)
+#     - MSE box loss (redundant with GIoU)
+#     - Center-ness loss (implicit in GIoU)
 #     """
 #     epsilon = 1e-7
     
-#     # Split predictions
+#     # Balanced class weights (Code 1 approach)
+#     class_counts = np.array([93960, 4966, 88892, 25484, 5419, 701])
+#     total = class_counts.sum()
+#     raw_weights = total / (len(class_counts) * class_counts + 1.0)
+#     raw_weights = np.sqrt(raw_weights)  # Moderate smoothing
+#     class_weights = tf.constant(raw_weights / raw_weights.mean(), dtype=tf.float32)
+    
+#     # Parse tensors
 #     obj_true = y_true[..., 0:1]
 #     box_true = y_true[..., 1:5]
 #     cls_true = y_true[..., 5:]
@@ -824,179 +1002,64 @@ def detection_loss(y_true, y_pred):
 #     noobj_mask = 1 - obj_true
     
 #     # ============================================
-#     # 1. OBJECTNESS LOSS with FOCAL LOSS
+#     # 1. OBJECTNESS LOSS - Simple BCE
 #     # ============================================
 #     obj_pred_clipped = tf.clip_by_value(obj_pred, epsilon, 1 - epsilon)
-    
-#     # BCE
 #     obj_bce = -(obj_true * tf.math.log(obj_pred_clipped) + 
 #                 (1 - obj_true) * tf.math.log(1 - obj_pred_clipped))
     
-#     # FOCAL LOSS for objectness
-#     gamma_obj = 3.0
-    
-#     # pt: probability of correct prediction
-#     # If obj_true=1, pt = obj_pred; if obj_true=0, pt = 1 - obj_pred
-#     pt_obj = tf.where(obj_true > 0.5, obj_pred, 1 - obj_pred)
-#     focal_weight_obj = tf.pow(1 - pt_obj, gamma_obj)
-    
-#     # Apply focal weight
-#     obj_loss = obj_mask * obj_bce * focal_weight_obj * 6.0
-#     noobj_loss = noobj_mask * obj_bce * focal_weight_obj * 0.3
+#     obj_loss = obj_mask * obj_bce * 5.0
+#     noobj_loss = noobj_mask * obj_bce * 0.5
 #     objectness_loss = tf.reduce_mean(obj_loss + noobj_loss)
     
 #     # ============================================
-#     # 2. BOX REGRESSION LOSS
+#     # 2. BOX REGRESSION - GIoU Loss (CORRECTED!)
 #     # ============================================
-#     box_diff = box_true - box_pred
-#     box_loss = obj_mask * tf.reduce_sum(tf.square(box_diff), axis=-1, keepdims=True)
-#     box_loss = tf.reduce_sum(box_loss) / (tf.reduce_sum(obj_mask) + epsilon)
-
-#     # L1 loss alternative
-#     # box_diff = box_true - box_pred
-#     # box_loss_l1 = tf.abs(box_diff)
-#     # box_loss = obj_mask * tf.reduce_sum(box_loss_l1, axis=-1, keepdims=True)
-#     # box_loss = tf.reduce_sum(box_loss) / (tf.reduce_sum(obj_mask) + epsilon)
+#     giou_loss, iou = compute_giou_loss(
+#         box_true, box_pred, ANCHORS, obj_mask, epsilon
+#     )
     
 #     # ============================================
-#     # 3. CLASSIFICATION LOSS with FOCAL LOSS
+#     # 3. CLASSIFICATION LOSS - Softmax CE
 #     # ============================================
+#     smoothing = 0.05
+#     cls_true_smooth = cls_true * (1 - smoothing) + smoothing / 6.0
     
-#     # Softmax (numerically stable)
+#     # Stable softmax
 #     logits_max = tf.reduce_max(cls_pred_logits, axis=-1, keepdims=True)
 #     logits_stable = cls_pred_logits - logits_max
 #     exp_logits = tf.exp(logits_stable)
 #     sum_exp = tf.reduce_sum(exp_logits, axis=-1, keepdims=True)
-    
-#     probs = exp_logits / (sum_exp + epsilon)
 #     log_probs = logits_stable - tf.math.log(sum_exp + epsilon)
     
-#     # FOCAL LOSS
-#     gamma_cls = 2.0
-#     pt_cls = tf.reduce_sum(cls_true * probs, axis=-1, keepdims=True)
-#     focal_weight_cls = tf.pow(1 - pt_cls, gamma_cls)
+#     # Cross-entropy with class weights
+#     cls_loss_raw = -tf.reduce_sum(cls_true_smooth * log_probs, axis=-1, keepdims=True)
     
-#     cls_loss_raw = -tf.reduce_sum(cls_true * log_probs, axis=-1, keepdims=True)
-#     cls_loss = obj_mask * cls_loss_raw * focal_weight_cls
+#     cls_true_idx = tf.argmax(cls_true, axis=-1)
+#     weights_per_sample = tf.gather(class_weights, cls_true_idx)
+#     weights_per_sample = tf.expand_dims(weights_per_sample, axis=-1)
+    
+#     cls_loss = obj_mask * cls_loss_raw * weights_per_sample
 #     cls_loss = tf.reduce_sum(cls_loss) / (tf.reduce_sum(obj_mask) + epsilon)
     
 #     # ============================================
-#     # 4. Diversity regularization (currently disabled)
+#     # 4. DIVERSITY LOSS
 #     # ============================================
+#     probs = exp_logits / (sum_exp + epsilon)
 #     cls_pred_mean = tf.reduce_mean(probs, axis=[0, 1, 2])
 #     target_dist = tf.ones_like(cls_pred_mean) / 6.0
 #     diversity_loss = tf.reduce_mean(tf.square(cls_pred_mean - target_dist))
-
-#     # ============================================
-#     # 5. Uncertainty penalty
-#     # ============================================
-#     # Penaliza objectness cuando la clasificación es incierta
-#     cls_pred_entropy = -tf.reduce_sum(probs * tf.math.log(probs + epsilon), axis=-1, keepdims=True)
-#     max_entropy = tf.math.log(6.0)  # log(num_classes)
-#     normalized_entropy = cls_pred_entropy / max_entropy  # [0,1], 1=muy incierto
-
-#     # Si objectness es alto pero clasificación incierta, penaliza
-#     uncertainty_penalty = obj_pred * normalized_entropy * obj_mask
-#     uncertainty_loss = tf.reduce_mean(uncertainty_penalty)
-
-#     # ============================================
-#     # 6. Class-conditional objectness penalty
-#     # ============================================
-#     # Only penalize objectness when classification is VERY wrong
-#     # (not just uncertain, but confidently wrong)
-    
-#     # Get predicted and true class indices
-#     cls_pred_idx = tf.argmax(probs, axis=-1) 
-#     cls_true_idx = tf.argmax(cls_true, axis=-1) 
-    
-#     # Check if they match
-#     class_mismatch = tf.cast(tf.not_equal(cls_pred_idx, cls_true_idx), tf.float32)
-#     class_mismatch = tf.expand_dims(class_mismatch, axis=-1)  # ← Add dimension back
-    
-#     # Get confidence in predicted class
-#     cls_confidence = tf.reduce_max(probs, axis=-1, keepdims=True)
-    
-#     # Only penalize when confidently wrong (>0.5 confidence)
-#     confident_wrong = class_mismatch * tf.cast(cls_confidence > 0.7, tf.float32)
-#     class_obj_penalty = obj_pred * confident_wrong * obj_mask
-#     class_obj_loss = tf.reduce_mean(class_obj_penalty)
     
 #     # ============================================
-#     # TOTAL LOSS
+#     # TOTAL LOSS - Optimized weights
 #     # ============================================
+#     # GIoU loss weight is high because it directly optimizes IoU metric
 #     total_loss = (
-#         2.5 * box_loss + 
-#         2.0 * objectness_loss + 
-#         10.0 * cls_loss +
-#         2.0 * class_obj_loss +
-#         0.3 * diversity_loss 
-#         # 1.0 * uncertainty_loss
+#         5.0 * giou_loss +          # KEY: Direct IoU optimization
+#         2.0 * objectness_loss +     # Standard
+#         3.0 * cls_loss +            # Balanced
+#         0.5 * diversity_loss        # Regularization
 #     )
-    
-#     return total_loss
-
-# Version estable de la funcion de perdida (no focal loss, necesita ajuste de pesos)
-# def detection_loss(y_true, y_pred):
-#     """Custom detection loss function combining objectness, bbox, and classification losses"""
-#     epsilon = 1e-7
-#     # Class weights SUAVIZADOS con raíz cuadrada
-#     raw_weights = np.array([
-#         1.0,   # go
-#         1.5,   # goLeft (era 2.0)
-#         1.0,   # stop  
-#         1.3,   # stopLeft (era 2.0)
-#         3.0,   # warning (era 8.0)
-#         4.0    # warningLeft (era 16.0)
-#     ])
-    
-#     # Suaviza con sqrt para reducir extremos
-#     class_weights = tf.constant(np.sqrt(raw_weights), dtype=tf.float32)
-#     # Resultado: [1.0, 4.11, 1.07, 1.57, 2.86, 4.81]
-    
-#     # Split predictions / ground truth
-#     obj_true = y_true[..., 0:1]
-#     box_true = y_true[..., 1:5]
-#     cls_true = y_true[..., 5:]
-
-#     # Predicted: apply sigmoid for objectness and class logits
-#     obj_pred = tf.sigmoid(y_pred[..., 0:1])
-#     cls_pred = tf.sigmoid(y_pred[..., 5:])
-
-#     # For box predictions: tx,ty should be sigmoided
-#     tx_ty_pred = tf.sigmoid(y_pred[..., 1:3])
-#     tw_th_pred = y_pred[..., 3:5]
-#     box_pred = tf.concat([tx_ty_pred, tw_th_pred], axis=-1)
-
-#     # Masks
-#     obj_mask = obj_true
-#     noobj_mask = 1 - obj_true
-
-#     # Objectness BCE
-#     obj_pred_clipped = tf.clip_by_value(obj_pred, epsilon, 1 - epsilon)
-#     obj_bce = -(obj_true * tf.math.log(obj_pred_clipped) + (1 - obj_true) * tf.math.log(1 - obj_pred_clipped))
-    
-#     # Aumenta el peso de los positivos
-#     obj_loss = obj_mask * obj_bce * 5.0  # Peso extra para objectness positivo
-#     noobj_loss = noobj_mask * obj_bce * 0.5  # Reduce peso de negativos
-#     objectness_loss = tf.reduce_mean(obj_loss + noobj_loss)
-
-#     # Box regression (sin cambios)
-#     box_diff = box_true - box_pred
-#     box_loss = obj_mask * tf.reduce_sum(tf.square(box_diff), axis=-1, keepdims=True)
-#     box_loss = tf.reduce_sum(box_loss) / (tf.reduce_sum(obj_mask) + epsilon)
-
-#     # Classification BCE WITH WEIGHTS
-#     cls_pred_clipped = tf.clip_by_value(cls_pred, epsilon, 1 - epsilon)
-#     cls_bce = -(cls_true * tf.math.log(cls_pred_clipped) + 
-#                 (1 - cls_true) * tf.math.log(1 - cls_pred_clipped))
-    
-#     # Apply per-class weights
-#     weighted_cls_bce = cls_bce * tf.expand_dims(class_weights, axis=0)
-#     cls_loss = obj_mask * tf.reduce_mean(weighted_cls_bce, axis=-1, keepdims=True)
-#     cls_loss = tf.reduce_sum(cls_loss) / (tf.reduce_sum(obj_mask) + epsilon)
-    
-#     # Aumenta peso de box loss por IoU bajo
-#     total_loss = 3.5 * box_loss + 2.0 * objectness_loss + 1.5 * cls_loss
     
 #     return total_loss
 
@@ -1029,11 +1092,11 @@ def train_model(model, train_data, val_data, train_loader, val_loader):
         if epoch < 3:  # Warmup
             return 0.0002 * (epoch + 1) / 3
         elif epoch < 15:
-            return 0.0002
+            return 0.00015  # ← REDUCIDO (era 0.0002)
         elif epoch < 30:
-            return 0.0001
+            return 0.00008  # ← REDUCIDO (era 0.0001)
         else:
-            return 0.00005
+            return 0.00003  # ← REDUCIDO (era 0.00005)
 
     
     model.compile(
@@ -1050,13 +1113,13 @@ def train_model(model, train_data, val_data, train_loader, val_loader):
     callbacks = [
         keras.callbacks.EarlyStopping(
             monitor='val_loss',
-            patience=8,
+            patience=6,
             restore_best_weights=True
         ),
         keras.callbacks.ReduceLROnPlateau(
             monitor='val_loss',
             factor=0.5,
-            patience=4,
+            patience=3,
             min_lr=1e-7
         ),
         keras.callbacks.ModelCheckpoint(
@@ -1078,6 +1141,7 @@ def train_model(model, train_data, val_data, train_loader, val_loader):
         steps_per_epoch=train_steps,
         validation_data=val_gen,
         validation_steps=val_steps,
+        initial_epoch=INITIAL_EPOCH if CONTINUE_FROM_CHECKPOINT else 0,
         epochs=EPOCHS,
         callbacks=callbacks,
         verbose=1
@@ -1202,7 +1266,7 @@ def non_max_suppression(boxes, iou_threshold=IOU_THRESHOLD_NMS):
 
 
 def compute_iou(box1, box2):
-    """Compute IoU between two boxes"""
+    """Standard IoU computation"""
     x1_1, y1_1, x2_1, y2_1 = box1[:4]
     x1_2, y1_2, x2_2, y2_2 = box2[:4]
     
@@ -1549,8 +1613,8 @@ def test_tflite_model(tflite_path, test_data, class_names, num_samples=30):
         
         results.append({
             'filename': item['filename'],
-            'ground_truth_count': len(item['boxes']),
-            'predicted_count': len(boxes),
+            'ground_truth_count': len(item['boxes']),  
+            'predicted_count': len(boxes),             
             'detections': detections,
             'boxes': boxes,
             'image': img,
@@ -1693,77 +1757,41 @@ def main():
     print("="*80)
     print("LISA Traffic Light DETECTION + CLASSIFICATION System")
     print("TensorFlow Version:", tf.__version__)
-    print(f"Configuration: MAX_SAMPLES={MAX_SAMPLES}, EPOCHS={EPOCHS}, BATCH_SIZE={BATCH_SIZE}")
+    print(f"Configuration: EPOCHS={EPOCHS}, BATCH_SIZE={BATCH_SIZE}")
     print("="*80)
     
-    # Load dataset and compute optimal anchors
-    print("\n[1/6] Loading ALL dataset (train + test sequences)...")
+    # [1/6] Load dataset with proper split
+    print("\n[1/6] Loading dataset with sequence-aware split...")
     loader = LISADetectionDataLoader(DATASET_ROOT, ANNOTATIONS_ROOT)
-    all_data = loader.load_dataset()  # ← This now includes EVERYTHING
-    print(f"Total images loaded: {len(all_data)}")
+    train_samples, val_samples, test_samples = loader.load_dataset()
     
-    # ==========================================
-    # KEY CHANGE: Random split instead of using predefined 'split' field
-    # ==========================================
+    # [2/6] Create datasets (validate paths, add metadata)
+    print("\n[2/6] Creating datasets...")
+    train_items = loader.create_dataset(train_samples, apply_calibration=True)
+    val_items = loader.create_dataset(val_samples, apply_calibration=False)
+    test_items = loader.create_dataset(test_samples, apply_calibration=False)
     
-    print("\n[2/6] Creating train/val/test split from ALL data...")
+    print(f"\nFinal dataset sizes:")
+    print(f"  Train: {len(train_items)} ({100*len(train_items)/(len(train_items)+len(val_items)+len(test_items)):.1f}%)")
+    print(f"  Val:   {len(val_items)} ({100*len(val_items)/(len(train_items)+len(val_items)+len(test_items)):.1f}%)")
+    print(f"  Test:  {len(test_items)} ({100*len(test_items)/(len(train_items)+len(val_items)+len(test_items)):.1f}%)")
     
-    # First, create dataset metadata (validate images exist)
-    all_items = loader.create_dataset(all_data, apply_calibration=False)
-    print(f"Valid samples: {len(all_items)}")
-    
-    # Split: 70% train, 15% val, 15% test
-    from sklearn.model_selection import train_test_split
-    
-    # First split: 70% train+val, 30% test
-    train_val_items, test_items = train_test_split(
-        all_items, 
-        test_size=0.15,  # 15% for test
-        random_state=42,
-        shuffle=True
-    )
-    
-    # Second split: split train+val into 70% train, 15% val
-    train_items, val_items = train_test_split(
-        train_val_items,
-        test_size=0.176,  # 0.176 * 0.85 ≈ 0.15 of total
-        random_state=42,
-        shuffle=True
-    )
-    
-    # Disable augmentation for validation and test
-    for item in val_items + test_items:
-        item['apply_calibration'] = False
-    
-    print(f"\nDataset split complete:")
-    print(f"  Train: {len(train_items)} ({100*len(train_items)/len(all_items):.1f}%)")
-    print(f"  Val:   {len(val_items)} ({100*len(val_items)/len(all_items):.1f}%)")
-    print(f"  Test:  {len(test_items)} ({100*len(test_items)/len(all_items):.1f}%)")
-    
-    # Verify the split includes all sequences
-    print("\nChecking data distribution:")
-    for split_name, split_data in [("Train", train_items), ("Val", val_items), ("Test", test_items)]:
-        sources = {}
-        for item in split_data:
-            # Extract source from img_dir
-            if 'dayTrain' in item['img_dir']:
-                source = 'dayTrain'
-            elif 'nightTrain' in item['img_dir']:
-                source = 'nightTrain'
-            elif 'daySequence' in item['img_dir']:
-                source = 'daySequence'
-            elif 'nightSequence' in item['img_dir']:
-                source = 'nightSequence'
-            else:
-                source = 'unknown'
-            sources[source] = sources.get(source, 0) + 1
-        
-        print(f"  {split_name}: {', '.join([f'{k}:{v}' for k,v in sources.items()])}")
-    
-    # Create model
-    print("\n[3/6] Creating detection model...")
-    model = create_detection_model(num_classes=loader.num_classes)
-    model.summary()
+    if CONTINUE_FROM_CHECKPOINT:
+        print(f"\n[3/6] MODO CONTINUACIÓN: Cargando desde {CHECKPOINT_PATH}")
+        model = keras.models.load_model(
+            CHECKPOINT_PATH,
+            custom_objects={
+                'detection_loss': detection_loss,
+                'classification_precision': classification_precision
+            },
+            compile=False
+        )
+        print(f"Modelo cargado desde época {INITIAL_EPOCH}")
+    else:
+         # Create model
+        print("\n[3/6] Creating detection model...")
+        model = create_detection_model(num_classes=loader.num_classes)
+        model.summary()
     
     # Train
     print("\n[4/6] Training model...")
@@ -1789,10 +1817,12 @@ def main():
         keras_test_results.append({
             'filename': item['filename'],
             'boxes': boxes,
+            'ground_truth_count': len(item['boxes']),  
+            'predicted_count': len(boxes),          
             'gt_boxes': item['boxes'],
             'orig_w': item['orig_w'],
             'orig_h': item['orig_h'],
-            'image': item['img_path']
+            'image': img
         })
     
     keras_aps, keras_map = evaluate_map(keras_test_results, loader.class_names, verbose=True)

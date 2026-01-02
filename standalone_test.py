@@ -13,7 +13,7 @@ import pandas as pd
 
 # Paths - CHANGE THESE IF NEEDED
 KERAS_MODEL = "best_detection_model.h5"
-TFLITE_MODEL = "tflite_models/traffic_light_detector_int8_hybrid.tflite"
+TFLITE_MODEL = "tflite_models/model_float32.tflite"
 DATASET_ROOT = "LISA Traffic Light Dataset"
 ANNOTATIONS_ROOT = os.path.join(DATASET_ROOT, "Annotations", "Annotations")
 
@@ -22,7 +22,7 @@ IMG_HEIGHT = 240
 IMG_WIDTH = 320
 GRID_SIZE = 16
 NUM_ANCHORS = 4
-CONF_THRESHOLD = 0.5  # Lowered for testing
+CONF_THRESHOLD = 0.25  # Lowered for testing
 CLASS_NAMES = ['go', 'goLeft', 'stop', 'stopLeft', 'warning', 'warningLeft']
 
 # Anchors (computed during training - using defaults for now)
@@ -119,17 +119,26 @@ def decode_predictions(predictions):
     
     return boxes
 
-def nms(boxes, iou_thresh=0.4):
+def nms(boxes, iou_threshold=0.3):
     """Non-maximum suppression"""
-    if not boxes:
+    if len(boxes) == 0:
         return []
     
     boxes = sorted(boxes, key=lambda x: x[4], reverse=True)
     keep = []
     
-    while boxes:
-        keep.append(boxes[0])
-        boxes = [b for b in boxes[1:] if compute_iou(keep[-1], b) < iou_thresh]
+    while len(boxes) > 0:
+        current = boxes[0]
+        keep.append(current)
+        boxes = boxes[1:]
+        
+        filtered = []
+        for box in boxes:
+            iou = compute_iou(current, box)
+            if iou < iou_threshold:
+                filtered.append(box)
+        
+        boxes = filtered
     
     return keep
 
