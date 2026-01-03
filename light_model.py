@@ -30,11 +30,11 @@ CELL_HEIGHT = IMG_HEIGHT // GRID_SIZE
 CELL_WIDTH = IMG_WIDTH // GRID_SIZE
 NUM_ANCHORS = 4
 BATCH_SIZE = 8
-EPOCHS = 80
+EPOCHS = 60
 LEARNING_RATE = 0.0001 
 IOU_THRESHOLD_EVAL = 0.25 
-IOU_THRESHOLD_NMS = 0.35   # aggresive NMS 
-CONF_THRESHOLD = 0.6 # 0.75 reduced for testing
+IOU_THRESHOLD_NMS = 0.3   # aggresive NMS 
+CONF_THRESHOLD = 0.3 # 0.75 reduced for testing
 MAX_SAMPLES = 43016 # Total Lisa Traffic Light Dataset samples (43016 total based on dataset ninja)
 
 # Dataset paths
@@ -850,8 +850,8 @@ def detection_loss(y_true, y_pred):
     class_counts = np.array([93960, 4966, 88892, 25484, 5419, 701])
     total = class_counts.sum()
     raw_weights = total / (len(class_counts) * class_counts + 1.0)
-    # raw_weights = np.power(raw_weights) # less aggressive smoothing
-    raw_weights = np.power(raw_weights, 0.8) #aggressive smoothing
+    raw_weights = np.sqrt(raw_weights) # less aggressive smoothing
+    # raw_weights = np.power(raw_weights, 0.8) #aggressive smoothing
     class_weights = tf.constant(raw_weights / raw_weights.mean(), dtype=tf.float32)
     
     # Parse tensors
@@ -876,21 +876,16 @@ def detection_loss(y_true, y_pred):
     obj_bce = -(obj_true * tf.math.log(obj_pred_clipped) + 
                 (1 - obj_true) * tf.math.log(1 - obj_pred_clipped))
     
-    obj_loss = obj_mask * obj_bce * 6.0  # Increased from 5.0
+    obj_loss = obj_mask * obj_bce * 5.0  # Increased from 5.0
     noobj_loss = noobj_mask * obj_bce * 0.5
     objectness_loss = tf.reduce_mean(obj_loss + noobj_loss)
     
     # ============================================
-    # 2. BOX REGRESSION - Slightly reduced
+    # 2. BOX REGRESSION - SIMPLE MSE
     # ============================================
-    position_diff = box_true[..., :2] - box_pred[..., :2]
-    size_diff = box_true[..., 2:] - box_pred[..., 2:]
-    
-    position_loss = tf.reduce_sum(tf.square(position_diff), axis=-1, keepdims=True)
-    size_loss = tf.reduce_sum(tf.square(size_diff), axis=-1, keepdims=True)
-    
-    size_mse = obj_mask * (2.0 * position_loss + 3.0 * size_loss)
-    box_loss = tf.reduce_sum(size_mse) / (tf.reduce_sum(obj_mask) + epsilon)
+    box_diff = box_true - box_pred
+    box_loss = obj_mask * tf.reduce_sum(tf.square(box_diff), axis=-1, keepdims=True)
+    box_loss = tf.reduce_sum(box_loss) / (tf.reduce_sum(obj_mask) + epsilon)
     
     # ============================================
     # 3. SIZE CONSISTENCY LOSS - Reduced
@@ -941,26 +936,17 @@ def detection_loss(y_true, y_pred):
     diversity_loss = tf.reduce_mean(tf.square(cls_pred_mean - target_dist))
     
     # ============================================
-    # TOTAL LOSS - REBALANCED FOR CLASSIFICATION
+    # TOTAL LOSS 
     # ============================================
-    # Best for classification improvement
+    # Best for mAP improvement
     total_loss = (
-        3.0 * box_loss +              # Muy reducido
-        1.5 * size_consistency_loss +  # Muy reducido
-        0.5 * aspect_loss +
-        4.0 * objectness_loss +        # Aumentado
-        12.0 * cls_loss +              # Aumentado
+        3.0 * box_loss +              # Reduced from 5.0
+        # 3.0 * size_consistency_loss +  # Reduced from 3.0
+        # 1.5 * aspect_loss +            # Reduced from 1.0
+        5.0 * objectness_loss +        # Increased from 2.0
+        4.0 * cls_loss +               # INCREASED from 3.0 
         0.5 * diversity_loss
     )
-    # Best for mAP improvement
-    # total_loss = (
-    #     4.0 * box_loss +              # Reduced from 5.0
-    #     2.0 * size_consistency_loss +  # Reduced from 3.0
-    #     0.5 * aspect_loss +            # Reduced from 1.0
-    #     3.0 * objectness_loss +        # Increased from 2.0
-    #     7.0 * cls_loss +               # INCREASED from 3.0 
-    #     0.5 * diversity_loss
-    # )
     
     return total_loss
 # Funcion alternativa para la pérdida con focal loss y pesos ajustados   
