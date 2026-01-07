@@ -12,7 +12,7 @@ import os
 import pandas as pd
 
 # Configuration
-KERAS_MODEL_PATH = "best_detection_model.h5"
+KERAS_MODEL_PATH = "best_ssd_frozen.h5"
 OUTPUT_DIR = "tflite_models"
 DATASET_ROOT = "LISA Traffic Light Dataset"
 ANNOTATIONS_ROOT = os.path.join(DATASET_ROOT, "Annotations", "Annotations")
@@ -36,7 +36,7 @@ def load_calibration_data(num_samples=NUM_CALIBRATION_SAMPLES):
         
         for clip in clips[:5]:
             clip_path = os.path.join(folder_path, clip)
-            csv_path = os.path.join(clip_path, "frameAnnotationsBULB.csv")
+            csv_path = os.path.join(clip_path, "frameAnnotationsBOX.csv")
             
             if not os.path.exists(csv_path):
                 continue

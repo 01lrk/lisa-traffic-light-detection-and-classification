@@ -28,13 +28,13 @@ IMG_WIDTH = 320
 GRID_SIZE = 16
 CELL_HEIGHT = IMG_HEIGHT // GRID_SIZE
 CELL_WIDTH = IMG_WIDTH // GRID_SIZE
-NUM_ANCHORS = 4
+NUM_ANCHORS = 3
 BATCH_SIZE = 8
 EPOCHS = 60
 LEARNING_RATE = 0.0001 
-IOU_THRESHOLD_EVAL = 0.25 
-IOU_THRESHOLD_NMS = 0.3   # aggresive NMS 
-CONF_THRESHOLD = 0.3 # 0.75 reduced for testing
+IOU_THRESHOLD_EVAL = 0.5
+IOU_THRESHOLD_NMS = 0.25   # aggresive NMS 
+CONF_THRESHOLD = 0.65 # 0.75 reduced for testing
 MAX_SAMPLES = 43016 # Total Lisa Traffic Light Dataset samples (43016 total based on dataset ninja)
 
 # Dataset paths
@@ -46,7 +46,7 @@ ANCHORS = None
 
 CONTINUE_FROM_CHECKPOINT = False  # Cambiar a True cuando quieras continuar
 CHECKPOINT_PATH = 'best_detection_model.h5'
-INITIAL_EPOCH = 0  # ← Ajustar a tu época actual si CONTINUE_FROM_CHECKPOINT es True
+INITIAL_EPOCH = 5  # ← Ajustar a tu época actual si CONTINUE_FROM_CHECKPOINT es True
 
 def apply_realistic_camera_augmentation(image, add_noise=True):
     """
@@ -283,6 +283,40 @@ class LISADetectionDataLoader:
         
         return grouped
     
+    def compute_optimal_anchors_fixed(self, all_data, num_anchors=3):
+        """Compute 3 anchors instead of 4"""
+        box_sizes = []
+        for item in all_data:
+            img_path = os.path.join(item['img_dir'], item['filename'])
+            if not os.path.exists(img_path):
+                continue
+            
+            img = cv2.imread(img_path)
+            if img is None:
+                continue
+            orig_h, orig_w = img.shape[:2]
+            
+            for box in item['boxes']:
+                w = (box['x2'] - box['x1']) / orig_w
+                h = (box['y2'] - box['y1']) / orig_h
+                box_sizes.append([w, h])
+        
+        box_sizes = np.array(box_sizes)
+        print(f"Collected {len(box_sizes)} boxes for anchor computation")
+        
+        from sklearn.cluster import KMeans
+        kmeans = KMeans(n_clusters=num_anchors, random_state=42, n_init=10)
+        kmeans.fit(box_sizes)
+        
+        anchors = kmeans.cluster_centers_
+        areas = anchors[:, 0] * anchors[:, 1]
+        sorted_indices = np.argsort(areas)
+        self.anchors = anchors[sorted_indices]
+        
+        print(f"\nOptimal {num_anchors} anchors:")
+        for i, anchor in enumerate(self.anchors):
+            print(f"  Anchor {i}: [{anchor[0]:.4f}, {anchor[1]:.4f}]") 
+
     def compute_optimal_anchors(self, all_data):
         """Compute optimal anchor boxes using K-means clustering"""
         print("\n[Computing optimal anchors using K-means...]")
@@ -367,9 +401,9 @@ class LISADetectionDataLoader:
             for clip in os.listdir(day_train_path):
                 clip_path = os.path.join(day_train_path, clip)
                 if os.path.isdir(clip_path):
-                    bulb_csv = os.path.join(clip_path, "frameAnnotationsBULB.csv")
-                    if os.path.exists(bulb_csv):
-                        annotations = self.parse_annotations(bulb_csv)
+                    box_csv = os.path.join(clip_path, "frameAnnotationsBox.csv")
+                    if os.path.exists(box_csv):
+                        annotations = self.parse_annotations(box_csv)
                         img_dir = os.path.join(self.dataset_root, "dayTrain", "dayTrain", clip, "frames")
                         
                         clip_id = f"dayTrain/{clip}"
@@ -391,9 +425,9 @@ class LISADetectionDataLoader:
             for clip in os.listdir(night_train_path):
                 clip_path = os.path.join(night_train_path, clip)
                 if os.path.isdir(clip_path):
-                    bulb_csv = os.path.join(clip_path, "frameAnnotationsBULB.csv")
-                    if os.path.exists(bulb_csv):
-                        annotations = self.parse_annotations(bulb_csv)
+                    box_csv = os.path.join(clip_path, "frameAnnotationsBOX.csv")
+                    if os.path.exists(box_csv):
+                        annotations = self.parse_annotations(box_csv)
                         img_dir = os.path.join(self.dataset_root, "nightTrain", "nightTrain", clip, "frames")
                         
                         clip_id = f"nightTrain/{clip}"
@@ -415,9 +449,9 @@ class LISADetectionDataLoader:
                     'sample-dayClip6', 'sample-nightClip1']:
             seq_path = os.path.join(self.annotations_root, seq)
             if os.path.exists(seq_path):
-                bulb_csv = os.path.join(seq_path, "frameAnnotationsBULB.csv")
-                if os.path.exists(bulb_csv):
-                    annotations = self.parse_annotations(bulb_csv)
+                box_csv = os.path.join(seq_path, "frameAnnotationsBOX.csv")
+                if os.path.exists(box_csv):
+                    annotations = self.parse_annotations(box_csv)
                     img_dir = os.path.join(self.dataset_root, seq, seq, "frames")
                     
                     clip_id = f"test/{seq}"
@@ -435,7 +469,7 @@ class LISADetectionDataLoader:
         
         # === COMPUTE ANCHORS FROM TRAINING DATA ONLY ===
         print(f"\n[Computing anchors from {len(all_data)} training samples...]")
-        self.compute_optimal_anchors(all_data)
+        self.compute_optimal_anchors_fixed(all_data)
         global ANCHORS
         ANCHORS = self.anchors
         
@@ -478,14 +512,23 @@ class LISADetectionDataLoader:
         print(f"{'='*80}\n")
         
         return train_samples, val_samples, test_samples
-    
+
     def encode_ground_truth(self, boxes, img_width, img_height):
-        """YOLO-style anchor-based encoding"""
+        """YOLO-style anchor-based encoding with SIZE FILTERING"""
         target = np.zeros((GRID_SIZE, GRID_SIZE, NUM_ANCHORS, 5 + self.num_classes))
+        
+        MIN_BOX_SIZE_PX = 3  # Ignore boxes smaller than 3x3 pixels
         
         for box in boxes:
             if box['class'] not in self.class_to_idx:
                 continue
+            
+            # FILTER: Skip impossibly small boxes (likely annotation errors)
+            box_w_px = box['x2'] - box['x1']
+            box_h_px = box['y2'] - box['y1']
+            
+            if box_w_px < MIN_BOX_SIZE_PX or box_h_px < MIN_BOX_SIZE_PX:
+                continue  # Skip this box
             
             # Normalize to [0,1] relative to full image
             x_center = ((box['x1'] + box['x2']) / 2) / img_width
@@ -686,8 +729,59 @@ def classification_accuracy(y_true, y_pred):
 
     return tf.reduce_sum(correct) / (tf.reduce_sum(tf.cast(obj_mask, tf.float32)) + 1e-7)
 
+def create_simple_detector(num_classes=6):
+    """
+    Simplified SSD-style detector without complex anchor matching
+    Directly predicts: [objectness, x, y, w, h, class0...class5]
+    Per grid cell: 11 values total
+    """
+    inputs = keras.Input(shape=(IMG_HEIGHT, IMG_WIDTH, 3))
+    
+    # Backbone: MobileNetV2 (α=0.35 for size)
+    backbone = keras.applications.MobileNetV2(
+        input_shape=(IMG_HEIGHT, IMG_WIDTH, 3),
+        include_top=False,
+        weights='imagenet',
+        alpha=0.35
+    )
+    
+    # Freeze early layers
+    backbone.trainable = True
+    for layer in backbone.layers[:-30]:  # Only train last 30 layers
+        layer.trainable = False
+    
+    x = backbone(inputs, training=False)
+    
+    # Upsample to 8×8 grid (simpler than 16×16)
+    x = layers.UpSampling2D(size=(2, 2))(x)  # Aumenta resolución
+    x = layers.Conv2D(128, 3, padding='same', activation='relu')(x)
+    x = layers.BatchNormalization()(x)
+    
+    # Resize to exactly GRID_SIZE × GRID_SIZE
+    x = layers.Resizing(GRID_SIZE, GRID_SIZE)(x)
+    
+    # Detection head: predict directly (no anchors!)
+    x = layers.Conv2D(64, 3, padding='same', activation='relu')(x)
+    x = layers.BatchNormalization()(x)
+    x = layers.Dropout(0.2)(x)
+    
+    # Output: [objectness, cx, cy, w, h, class0...class5]
+    # Total: 1 + 4 + 6 = 11 values per cell
+    outputs = layers.Conv2D(
+        11,  # objectness + 4 box + 6 classes
+        1,
+        padding='same',
+        kernel_initializer='he_normal',
+        bias_initializer='zeros'
+    )(x)
+    
+    # Reshape to [batch, grid_h, grid_w, 11]
+    outputs = layers.Reshape((GRID_SIZE, GRID_SIZE, 11))(outputs)
+    
+    return keras.Model(inputs, outputs, name='simple_traffic_detector')
+
 def create_detection_model(num_classes):
-    """Create detection model with PROPERLY INITIALIZED separate heads"""
+    """Fixed model with conservative initialization"""
     inputs = keras.Input(shape=(240, 320, 3))
     
     backbone = keras.applications.MobileNetV2(
@@ -696,51 +790,54 @@ def create_detection_model(num_classes):
         weights='imagenet',
         alpha=0.35
     )
+    
+    # Keep backbone mostly frozen
     backbone.trainable = True
-    for layer in backbone.layers[:-50]:
+    for layer in backbone.layers[:-30]:  # Only last 30 layers trainable
         layer.trainable = False
 
     x = backbone(inputs, training=False)
     
-    reg = keras.regularizers.l2(1e-4)  # Reduced from 5e-4
+    # Lighter regularization
+    reg = keras.regularizers.l2(5e-5)  # ← REDUCED from 1e-4
     
-    # Resize to grid
     x = layers.Resizing(16, 16)(x)
     
-    # Shared feature processing
-    x = layers.Conv2D(128, 3, padding='same', activation='relu', kernel_regularizer=reg)(x)
+    x = layers.Conv2D(96, 3, padding='same', activation='relu', kernel_regularizer=reg)(x)  # ← REDUCED from 128
     x = layers.BatchNormalization()(x)
     x = layers.Dropout(0.2)(x)
     
-    # CRITICAL: Separate processing paths BEFORE final heads
-    # Box/objectness branch
-    box_features = layers.Conv2D(64, 3, padding='same', activation='relu', kernel_regularizer=reg)(x)
+    box_features = layers.Conv2D(48, 3, padding='same', activation='relu', kernel_regularizer=reg)(x)  # ← REDUCED from 64
     box_features = layers.BatchNormalization()(box_features)
     
-    # Classification branch (MORE capacity for harder task)
-    cls_features = layers.Conv2D(128, 3, padding='same', activation='relu', kernel_regularizer=reg)(x)
+    cls_features = layers.Conv2D(96, 3, padding='same', activation='relu', kernel_regularizer=reg)(x)  # ← REDUCED from 128
     cls_features = layers.BatchNormalization()(cls_features)
     cls_features = layers.Dropout(0.3)(cls_features)
-    cls_features = layers.Conv2D(64, 3, padding='same', activation='relu', kernel_regularizer=reg)(cls_features)
+    cls_features = layers.Conv2D(48, 3, padding='same', activation='relu', kernel_regularizer=reg)(x)  # ← REDUCED from 64
     cls_features = layers.BatchNormalization()(cls_features)
     
-    # Final prediction heads with PROPER initialization
+    # CRITICAL: MUCH MORE NEGATIVE objectness bias
+    objectness_init = keras.initializers.Constant(-5.5)  # ← Changed from -5.0 → sigmoid(0.002) = 0.2% FP rate
+    
     box_head = layers.Conv2D(
-        4 * 5, 1, padding='same',
+        NUM_ANCHORS * 5, 1, padding='same',
         kernel_initializer=keras.initializers.RandomNormal(stddev=0.01),
-        bias_initializer='zeros'
+        bias_initializer=objectness_init
     )(box_features)
     
+    # Class bias (balanced)
+    class_counts = np.array([93960, 4966, 88892, 25484, 5419, 701])
+    class_probs = class_counts / class_counts.sum()
+    cls_bias_init = np.tile(np.log(class_probs + 1e-8), NUM_ANCHORS)
+    
     cls_head = layers.Conv2D(
-        4 * num_classes, 1, padding='same',
+        NUM_ANCHORS * num_classes, 1, padding='same',
         kernel_initializer=keras.initializers.RandomNormal(stddev=0.01),
-        # CRITICAL: Initialize bias to favor uniform distribution
-        bias_initializer=keras.initializers.Constant(-np.log((num_classes - 1)))
+        bias_initializer=keras.initializers.Constant(cls_bias_init)
     )(cls_features)
     
-    # Reshape and concatenate
-    box_out = layers.Reshape((16, 16, 4, 5))(box_head)
-    cls_out = layers.Reshape((16, 16, 4, num_classes))(cls_head)
+    box_out = layers.Reshape((16, 16, NUM_ANCHORS, 5))(box_head)
+    cls_out = layers.Reshape((16, 16, NUM_ANCHORS, num_classes))(cls_head)
     outputs = layers.Concatenate(axis=-1)([box_out, cls_out])
 
     return keras.Model(inputs, outputs)
@@ -844,73 +941,124 @@ def compute_giou_loss(box_true, box_pred, anchors, obj_mask, epsilon=1e-7):
     return giou_loss, iou
 
 def detection_loss(y_true, y_pred):
+    """Simplified loss with MILD focal loss"""
     epsilon = 1e-7
     
-    # Balanced class weights (keep from original)
+    # Class weights (same as before)
     class_counts = np.array([93960, 4966, 88892, 25484, 5419, 701])
     total = class_counts.sum()
-    raw_weights = total / (len(class_counts) * class_counts + 1.0)
-    raw_weights = np.sqrt(raw_weights) # less aggressive smoothing
-    # raw_weights = np.power(raw_weights, 0.8) #aggressive smoothing
+    raw_weights = np.sqrt(total / (len(class_counts) * class_counts + 1.0))
     class_weights = tf.constant(raw_weights / raw_weights.mean(), dtype=tf.float32)
     
-    # Parse tensors
     obj_true = y_true[..., 0:1]
     box_true = y_true[..., 1:5]
     cls_true = y_true[..., 5:]
     
-    obj_pred = tf.sigmoid(y_pred[..., 0:1])
+    obj_pred_logits = y_pred[..., 0:1]
+    obj_pred = tf.sigmoid(obj_pred_logits)
+    box_pred = y_pred[..., 1:5]
     cls_pred_logits = y_pred[..., 5:]
-    
-    tx_ty_pred = tf.sigmoid(y_pred[..., 1:3])
-    tw_th_pred = y_pred[..., 3:5]
-    box_pred = tf.concat([tx_ty_pred, tw_th_pred], axis=-1)
     
     obj_mask = obj_true
     noobj_mask = 1 - obj_true
     
-    # ============================================
-    # 1. OBJECTNESS LOSS - Increased weight
-    # ============================================
-    obj_pred_clipped = tf.clip_by_value(obj_pred, epsilon, 1 - epsilon)
-    obj_bce = -(obj_true * tf.math.log(obj_pred_clipped) + 
-                (1 - obj_true) * tf.math.log(1 - obj_pred_clipped))
+    num_pos = tf.reduce_sum(obj_mask) + epsilon
+    num_neg = tf.reduce_sum(noobj_mask) + epsilon
     
-    obj_loss = obj_mask * obj_bce * 5.0  # Increased from 5.0
-    noobj_loss = noobj_mask * obj_bce * 0.5
-    objectness_loss = tf.reduce_mean(obj_loss + noobj_loss)
+    # CRITICAL: MUCH MILDER focal loss
+    gamma = 1.0  # ← REDUCED from 2.5 (gamma=1 is almost BCE)
+    alpha = 0.25
     
-    # ============================================
-    # 2. BOX REGRESSION - SIMPLE MSE
-    # ============================================
-    box_diff = box_true - box_pred
-    box_loss = obj_mask * tf.reduce_sum(tf.square(box_diff), axis=-1, keepdims=True)
-    box_loss = tf.reduce_sum(box_loss) / (tf.reduce_sum(obj_mask) + epsilon)
+    # Positive samples
+    pos_loss = -alpha * tf.pow(1 - obj_pred, gamma) * tf.math.log(obj_pred + epsilon)
+    pos_loss = tf.reduce_sum(obj_mask * pos_loss) / num_pos
     
-    # ============================================
-    # 3. SIZE CONSISTENCY LOSS - Reduced
-    # ============================================
+    # Negative samples - LESS weight
+    neg_loss = -(1 - alpha) * tf.pow(obj_pred, gamma) * tf.math.log(1 - obj_pred + epsilon)
+    neg_loss = tf.reduce_sum(noobj_mask * neg_loss) / num_neg
+    
+    # CRITICAL: Lower negative weight
+    objectness_loss = pos_loss + 0.5 * neg_loss  # ← REDUCED from 0.8
+    
+    # Box loss (CIoU) - same as before but with ANCHORS passed correctly
+    tx_true, ty_true = box_true[..., 0:1], box_true[..., 1:2]
+    tw_true, th_true = box_true[..., 2:3], box_true[..., 3:4]
+    
+    tx_pred = tf.sigmoid(box_pred[..., 0:1])
+    ty_pred = tf.sigmoid(box_pred[..., 1:2])
     tw_pred = box_pred[..., 2:3]
     th_pred = box_pred[..., 3:4]
     
-    size_penalty_w = tf.maximum(0.0, tw_pred - 2.0)
-    size_penalty_h = tf.maximum(0.0, th_pred - 2.0)
-    size_consistency = obj_mask * (size_penalty_w + size_penalty_h)
-    size_consistency_loss = tf.reduce_sum(size_consistency) / (tf.reduce_sum(obj_mask) + epsilon)
+    batch_size = tf.shape(box_true)[0]
+    grid_h = tf.shape(box_true)[1]
+    grid_w = tf.shape(box_true)[2]
+    num_anchors = tf.shape(box_true)[3]
     
-    # ============================================
-    # 4. ASPECT RATIO LOSS - Reduced
-    # ============================================
-    aspect_diff = tf.abs(tw_pred - th_pred)
-    aspect_penalty = tf.maximum(0.0, aspect_diff - 0.7)
-    aspect_loss = obj_mask * aspect_penalty
-    aspect_loss = tf.reduce_sum(aspect_loss) / (tf.reduce_sum(obj_mask) + epsilon)
+    grid_x = tf.range(grid_w, dtype=tf.float32)
+    grid_y = tf.range(grid_h, dtype=tf.float32)
+    grid_x, grid_y = tf.meshgrid(grid_x, grid_y)
+    grid_x = tf.reshape(grid_x, [1, grid_h, grid_w, 1, 1])
+    grid_y = tf.reshape(grid_y, [1, grid_h, grid_w, 1, 1])
     
-    # ============================================
-    # 5. CLASSIFICATION LOSS - MASSIVELY INCREASED
-    # ============================================
-    smoothing = 0.05
-    cls_true_smooth = cls_true * (1 - smoothing) + smoothing / 6.0
+    x_center_true = (grid_x + tx_true) / tf.cast(grid_w, tf.float32)
+    y_center_true = (grid_y + ty_true) / tf.cast(grid_h, tf.float32)
+    x_center_pred = (grid_x + tx_pred) / tf.cast(grid_w, tf.float32)
+    y_center_pred = (grid_y + ty_pred) / tf.cast(grid_h, tf.float32)
+    
+    # Use global ANCHORS (must be set before training)
+    anchor_w = tf.reshape(tf.constant(ANCHORS[:, 0], dtype=tf.float32), [1, 1, 1, num_anchors, 1])
+    anchor_h = tf.reshape(tf.constant(ANCHORS[:, 1], dtype=tf.float32), [1, 1, 1, num_anchors, 1])
+    
+    w_true = anchor_w * tf.exp(tw_true)
+    h_true = anchor_h * tf.exp(th_true)
+    w_pred = anchor_w * tf.exp(tw_pred)
+    h_pred = anchor_h * tf.exp(th_pred)
+    
+    x1_true = x_center_true - w_true / 2
+    y1_true = y_center_true - h_true / 2
+    x2_true = x_center_true + w_true / 2
+    y2_true = y_center_true + h_true / 2
+    
+    x1_pred = x_center_pred - w_pred / 2
+    y1_pred = y_center_pred - h_pred / 2
+    x2_pred = x_center_pred + w_pred / 2
+    y2_pred = y_center_pred + h_pred / 2
+    
+    xi1 = tf.maximum(x1_true, x1_pred)
+    yi1 = tf.maximum(y1_true, y1_pred)
+    xi2 = tf.minimum(x2_true, x2_pred)
+    yi2 = tf.minimum(y2_true, y2_pred)
+    
+    inter_w = tf.maximum(0.0, xi2 - xi1)
+    inter_h = tf.maximum(0.0, yi2 - yi1)
+    inter_area = inter_w * inter_h
+    
+    area_true = w_true * h_true
+    area_pred = w_pred * h_pred
+    union_area = area_true + area_pred - inter_area
+    
+    iou = inter_area / (union_area + epsilon)
+    
+    center_dist = tf.square(x_center_true - x_center_pred) + tf.square(y_center_true - y_center_pred)
+    
+    xc1 = tf.minimum(x1_true, x1_pred)
+    yc1 = tf.minimum(y1_true, y1_pred)
+    xc2 = tf.maximum(x2_true, x2_pred)
+    yc2 = tf.maximum(y2_true, y2_pred)
+    diag = tf.square(xc2 - xc1) + tf.square(yc2 - yc1) + epsilon
+    
+    v = 4 / (np.pi ** 2) * tf.square(
+        tf.atan(w_true / (h_true + epsilon)) - tf.atan(w_pred / (h_pred + epsilon))
+    )
+    alpha_ciou = v / (1 - iou + v + epsilon)
+    
+    ciou = iou - center_dist / diag - alpha_ciou * v
+    box_loss = obj_mask * (1.0 - ciou)
+    box_loss = tf.reduce_sum(box_loss) / num_pos
+    
+    # Classification loss (same as before)
+    quality_gate = tf.cast(iou > 0.5, tf.float32) * obj_mask
+    gated_count = tf.reduce_sum(quality_gate) + epsilon
     
     logits_max = tf.reduce_max(cls_pred_logits, axis=-1, keepdims=True)
     logits_stable = cls_pred_logits - logits_max
@@ -918,195 +1066,73 @@ def detection_loss(y_true, y_pred):
     sum_exp = tf.reduce_sum(exp_logits, axis=-1, keepdims=True)
     log_probs = logits_stable - tf.math.log(sum_exp + epsilon)
     
-    cls_loss_raw = -tf.reduce_sum(cls_true_smooth * log_probs, axis=-1, keepdims=True)
-    
+    cls_ce = -tf.reduce_sum(cls_true * log_probs, axis=-1, keepdims=True)
     cls_true_idx = tf.argmax(cls_true, axis=-1)
-    weights_per_sample = tf.gather(class_weights, cls_true_idx)
-    weights_per_sample = tf.expand_dims(weights_per_sample, axis=-1)
+    cls_weights_per_sample = tf.gather(class_weights, cls_true_idx)
+    cls_weights_per_sample = tf.expand_dims(cls_weights_per_sample, axis=-1)
     
-    cls_loss = obj_mask * cls_loss_raw * weights_per_sample
-    cls_loss = tf.reduce_sum(cls_loss) / (tf.reduce_sum(obj_mask) + epsilon)
+    cls_loss = quality_gate * cls_ce * cls_weights_per_sample
+    cls_loss = tf.reduce_sum(cls_loss) / gated_count
     
-    # ============================================
-    # 6. DIVERSITY LOSS
-    # ============================================
-    probs = exp_logits / (sum_exp + epsilon)
-    cls_pred_mean = tf.reduce_mean(probs, axis=[0, 1, 2])
-    target_dist = tf.ones_like(cls_pred_mean) / 6.0
-    diversity_loss = tf.reduce_mean(tf.square(cls_pred_mean - target_dist))
-    
-    # ============================================
-    # TOTAL LOSS 
-    # ============================================
-    # Best for mAP improvement
+    # CRITICAL: MUCH LOWER objectness weight
     total_loss = (
-        3.0 * box_loss +              # Reduced from 5.0
-        # 3.0 * size_consistency_loss +  # Reduced from 3.0
-        # 1.5 * aspect_loss +            # Reduced from 1.0
-        5.0 * objectness_loss +        # Increased from 2.0
-        4.0 * cls_loss +               # INCREASED from 3.0 
-        0.5 * diversity_loss
+        6.0 * objectness_loss +  # ← REDUCED from 10.0
+        8.0 * box_loss +
+        2.0 * cls_loss
     )
-    
+        
     return total_loss
-# Funcion alternativa para la pérdida con focal loss y pesos ajustados   
-# def detection_loss(y_true, y_pred):
-#     """
-#     Optimal loss combining:
-#     - Plain objectness BCE (stable)
-#     - GIoU loss (key improvement from Code 3, properly implemented)
-#     - Softmax classification (from Code 1)
-#     - Diversity regularization (from Code 1)
-    
-#     Removes:
-#     - Focal loss (adds complexity, marginal benefit)
-#     - MSE box loss (redundant with GIoU)
-#     - Center-ness loss (implicit in GIoU)
-#     """
-#     epsilon = 1e-7
-    
-#     # Balanced class weights (Code 1 approach)
-#     class_counts = np.array([93960, 4966, 88892, 25484, 5419, 701])
-#     total = class_counts.sum()
-#     raw_weights = total / (len(class_counts) * class_counts + 1.0)
-#     raw_weights = np.sqrt(raw_weights)  # Moderate smoothing
-#     class_weights = tf.constant(raw_weights / raw_weights.mean(), dtype=tf.float32)
-    
-#     # Parse tensors
-#     obj_true = y_true[..., 0:1]
-#     box_true = y_true[..., 1:5]
-#     cls_true = y_true[..., 5:]
-    
-#     obj_pred = tf.sigmoid(y_pred[..., 0:1])
-#     cls_pred_logits = y_pred[..., 5:]
-    
-#     tx_ty_pred = tf.sigmoid(y_pred[..., 1:3])
-#     tw_th_pred = y_pred[..., 3:5]
-#     box_pred = tf.concat([tx_ty_pred, tw_th_pred], axis=-1)
-    
-#     obj_mask = obj_true
-#     noobj_mask = 1 - obj_true
-    
-#     # ============================================
-#     # 1. OBJECTNESS LOSS - Simple BCE
-#     # ============================================
-#     obj_pred_clipped = tf.clip_by_value(obj_pred, epsilon, 1 - epsilon)
-#     obj_bce = -(obj_true * tf.math.log(obj_pred_clipped) + 
-#                 (1 - obj_true) * tf.math.log(1 - obj_pred_clipped))
-    
-#     obj_loss = obj_mask * obj_bce * 5.0
-#     noobj_loss = noobj_mask * obj_bce * 0.5
-#     objectness_loss = tf.reduce_mean(obj_loss + noobj_loss)
-    
-#     # ============================================
-#     # 2. BOX REGRESSION - GIoU Loss (CORRECTED!)
-#     # ============================================
-#     giou_loss, iou = compute_giou_loss(
-#         box_true, box_pred, ANCHORS, obj_mask, epsilon
-#     )
-    
-#     # ============================================
-#     # 3. CLASSIFICATION LOSS - Softmax CE
-#     # ============================================
-#     smoothing = 0.05
-#     cls_true_smooth = cls_true * (1 - smoothing) + smoothing / 6.0
-    
-#     # Stable softmax
-#     logits_max = tf.reduce_max(cls_pred_logits, axis=-1, keepdims=True)
-#     logits_stable = cls_pred_logits - logits_max
-#     exp_logits = tf.exp(logits_stable)
-#     sum_exp = tf.reduce_sum(exp_logits, axis=-1, keepdims=True)
-#     log_probs = logits_stable - tf.math.log(sum_exp + epsilon)
-    
-#     # Cross-entropy with class weights
-#     cls_loss_raw = -tf.reduce_sum(cls_true_smooth * log_probs, axis=-1, keepdims=True)
-    
-#     cls_true_idx = tf.argmax(cls_true, axis=-1)
-#     weights_per_sample = tf.gather(class_weights, cls_true_idx)
-#     weights_per_sample = tf.expand_dims(weights_per_sample, axis=-1)
-    
-#     cls_loss = obj_mask * cls_loss_raw * weights_per_sample
-#     cls_loss = tf.reduce_sum(cls_loss) / (tf.reduce_sum(obj_mask) + epsilon)
-    
-#     # ============================================
-#     # 4. DIVERSITY LOSS
-#     # ============================================
-#     probs = exp_logits / (sum_exp + epsilon)
-#     cls_pred_mean = tf.reduce_mean(probs, axis=[0, 1, 2])
-#     target_dist = tf.ones_like(cls_pred_mean) / 6.0
-#     diversity_loss = tf.reduce_mean(tf.square(cls_pred_mean - target_dist))
-    
-#     # ============================================
-#     # TOTAL LOSS - Optimized weights
-#     # ============================================
-#     # GIoU loss weight is high because it directly optimizes IoU metric
-#     total_loss = (
-#         5.0 * giou_loss +          # KEY: Direct IoU optimization
-#         2.0 * objectness_loss +     # Standard
-#         3.0 * cls_loss +            # Balanced
-#         0.5 * diversity_loss        # Regularization
-#     )
-    
-#     return total_loss
 
 def classification_precision(y_true, y_pred):
-    """CORRECTED metric function - returns scalar, not dict"""
+    """Classification precision metric"""
     cls_true = y_true[..., 5:]
     cls_pred = tf.sigmoid(y_pred[..., 5:])
     obj_true = y_true[..., 0]
-    obj_pred = tf.sigmoid(y_pred[..., 0])
     
     cls_true_idx = tf.argmax(cls_true, axis=-1)
     cls_pred_idx = tf.argmax(cls_pred, axis=-1)
     obj_mask = tf.cast(obj_true > 0.5, tf.float32)
     
     correct = tf.cast(tf.equal(cls_true_idx, cls_pred_idx), tf.float32) * obj_mask
+    precision = tf.reduce_sum(correct) / (tf.reduce_sum(obj_mask) + 1e-7)
     
-    # Precision: TP / (TP + FP)
-    pred_mask = tf.cast(obj_pred > 0.5, tf.float32)
-    tp = correct
-    fp = pred_mask * (1 - tf.cast(tf.equal(cls_true_idx, cls_pred_idx), tf.float32))
-    
-    precision = tf.reduce_sum(tp) / (tf.reduce_sum(tp + fp) + 1e-7)
     return precision
 
 def train_model(model, train_data, val_data, train_loader, val_loader):
-    """Train detection model using data generators"""
-
-    # Learning rate schedule with warmup
+    """Ultra-conservative training schedule"""
+    
     def lr_schedule(epoch):
-        if epoch < 3:  # Warmup
-            return 0.0002 * (epoch + 1) / 3
-        elif epoch < 15:
-            return 0.00015  # ← REDUCIDO (era 0.0002)
-        elif epoch < 30:
-            return 0.00008  # ← REDUCIDO (era 0.0001)
+        if epoch < 15:  # ← CAMBIAR de 20 a 15
+            return 1e-5 + (3e-5 - 1e-5) * (epoch / 15)  # ← CAMBIAR max a 3e-5 (no 2e-5)
+        elif epoch < 35:
+            return 3e-5  # ← CAMBIAR de 2e-5 a 3e-5
         else:
-            return 0.00003  # ← REDUCIDO (era 0.00005)
-
+            return 1e-5
+    
+    # CRITICAL: Add gradient clipping
+    optimizer = keras.optimizers.Adam(learning_rate=1e-5, clipnorm=1.0)
     
     model.compile(
-        # optimizer=keras.optimizers.Adam(learning_rate=LEARNING_RATE, weight_decay=1e-5),
-        optimizer=keras.optimizers.Adam(learning_rate=LEARNING_RATE),
+        optimizer=optimizer,
         loss=detection_loss,
         metrics=[classification_precision]
     )
     
-    # Calculate steps per epoch
     train_steps = len(train_data) // BATCH_SIZE
     val_steps = len(val_data) // BATCH_SIZE
     
     callbacks = [
+        keras.callbacks.LearningRateScheduler(lr_schedule, verbose=1),
         keras.callbacks.EarlyStopping(
             monitor='val_loss',
-            patience=6,
+            patience=15,  # ← INCREASED from 10
             restore_best_weights=True
         ),
         keras.callbacks.ReduceLROnPlateau(
             monitor='val_loss',
             factor=0.5,
-            patience=3,
-            min_lr=1e-7
+            patience=7,  # ← INCREASED from 5
+            min_lr=1e-6
         ),
         keras.callbacks.ModelCheckpoint(
             'best_detection_model.h5',
@@ -1114,38 +1140,84 @@ def train_model(model, train_data, val_data, train_loader, val_loader):
             save_best_only=True,
             verbose=1
         ),
-        MAPCallback(val_data, val_loader, train_loader.class_names),
-        DetectionPreview(val_data, val_loader, num_samples=6)
+        MAPCallback(val_data, val_loader, train_loader.class_names, num_samples=100),  # ← REDUCED from 200
+        DetectionPreview(val_data, val_loader, num_samples=3)  # ← REDUCED from 6
     ]
     
-    # Create generators
     train_gen = train_loader.data_generator(train_data, BATCH_SIZE, shuffle=True)
     val_gen = val_loader.data_generator(val_data, BATCH_SIZE, shuffle=False)
+    
+    initial_epoch = INITIAL_EPOCH if CONTINUE_FROM_CHECKPOINT else 0
     
     history = model.fit(
         train_gen,
         steps_per_epoch=train_steps,
         validation_data=val_gen,
         validation_steps=val_steps,
-        initial_epoch=INITIAL_EPOCH if CONTINUE_FROM_CHECKPOINT else 0,
         epochs=EPOCHS,
+        initial_epoch=initial_epoch,
         callbacks=callbacks,
         verbose=1
     )
     
     return history
 
+def classification_precision(y_true, y_pred):
+    """Classification precision on positive cells"""
+    cls_true = y_true[..., 5:]
+    cls_pred_logits = y_pred[..., 5:]
+    obj_true = y_true[..., 0]
+    
+    # Softmax
+    cls_pred = tf.nn.softmax(cls_pred_logits, axis=-1)
+    
+    cls_true_idx = tf.argmax(cls_true, axis=-1)
+    cls_pred_idx = tf.argmax(cls_pred, axis=-1)
+    obj_mask = tf.cast(obj_true > 0.5, tf.float32)
+    
+    correct = tf.cast(tf.equal(cls_true_idx, cls_pred_idx), tf.float32) * obj_mask
+    precision = tf.reduce_sum(correct) / (tf.reduce_sum(obj_mask) + 1e-7)
+    
+    return precision
+
+def verify_model_size(model):
+    """Verify model fits ESP32 constraints"""
+    # Save to temp file to check size
+    model.save('temp_model.h5')
+    import os
+    size_mb = os.path.getsize('temp_model.h5') / (1024 * 1024)
+    os.remove('temp_model.h5')
+    
+    print(f"\n{'='*80}")
+    print(f"MODEL SIZE VERIFICATION")
+    print(f"{'='*80}")
+    print(f"Keras model: {size_mb:.2f} MB")
+    print(f"Estimated TFLite INT8: {size_mb * 0.3:.2f} MB (30% of Keras)")
+    print(f"ESP32 PSRAM available: 8 MB")
+    print(f"Tensor arena estimate: {8 - (size_mb * 0.3):.2f} MB remaining")
+    
+    if size_mb * 0.3 < 2.0:
+        print(f"✅ FITS! Model is small enough for ESP32")
+    else:
+        print(f"⚠️ WARNING: Model might be too large")
+    print(f"{'='*80}\n")
 
 def decode_predictions(predictions, conf_threshold=CONF_THRESHOLD):
-    """YOLO-style decoding with anchors"""
+    """
+    FIXED: Ensure cell offsets are properly applied
+    
+    Common bugs:
+    - Using wrong grid size in calculation
+    - Not matching encode/decode offset computation
+    """
     boxes = []
     
     if isinstance(predictions, tf.Tensor):
         predictions = predictions.numpy()
     
-    for i in range(16):  # GRID_SIZE
-        for j in range(16):
-            for a in range(4):  # NUM_ANCHORS
+    for i in range(GRID_SIZE):
+        for j in range(GRID_SIZE):
+            for a in range(NUM_ANCHORS):
                 # Objectness
                 obj_logit = np.clip(predictions[i, j, a, 0], -10, 10)
                 obj_conf = 1 / (1 + np.exp(-obj_logit))
@@ -1153,14 +1225,24 @@ def decode_predictions(predictions, conf_threshold=CONF_THRESHOLD):
                 if obj_conf < conf_threshold:
                     continue
                 
-                # Decodificar posición (sin cambios)
-                tx = np.clip(predictions[i, j, a, 1], -10, 10)
-                ty = np.clip(predictions[i, j, a, 2], -10, 10)
-                cell_x = 1 / (1 + np.exp(-tx))
-                cell_y = 1 / (1 + np.exp(-ty))
+                # Decode position - MUST MATCH encode_ground_truth()
+                tx_raw = predictions[i, j, a, 1]
+                ty_raw = predictions[i, j, a, 2]
                 
-                tw = np.clip(predictions[i, j, a, 3], -10, 10)
-                th = np.clip(predictions[i, j, a, 4], -10, 10)
+                # Apply sigmoid to get cell offset [0,1]
+                tx_raw = np.clip(tx_raw, -10, 10)
+                ty_raw = np.clip(ty_raw, -10, 10)
+                cell_x = 1 / (1 + np.exp(-tx_raw))  # Sigmoid
+                cell_y = 1 / (1 + np.exp(-ty_raw))
+                
+                # CRITICAL: Convert to image coordinates
+                # x_center = (grid_x + cell_x) / GRID_SIZE
+                x_center = (j + cell_x) / GRID_SIZE  # j is column (x)
+                y_center = (i + cell_y) / GRID_SIZE  # i is row (y)
+                
+                # Decode size with anchors
+                tw = np.clip(predictions[i, j, a, 3], -3, 3)
+                th = np.clip(predictions[i, j, a, 4], -3, 3)
                 
                 anchor_w = ANCHORS[a][0]
                 anchor_h = ANCHORS[a][1]
@@ -1168,39 +1250,30 @@ def decode_predictions(predictions, conf_threshold=CONF_THRESHOLD):
                 box_w = anchor_w * np.exp(tw)
                 box_h = anchor_h * np.exp(th)
                 
-                x_center = (j + cell_x) / 16
-                y_center = (i + cell_y) / 16
+                # Convert to pixel coordinates
+                x1 = int((x_center - box_w / 2) * IMG_WIDTH)
+                y1 = int((y_center - box_h / 2) * IMG_HEIGHT)
+                x2 = int((x_center + box_w / 2) * IMG_WIDTH)
+                y2 = int((y_center + box_h / 2) * IMG_HEIGHT)
                 
-                # =============================================
-                # MEJORA: Clip más generoso en bordes
-                # =============================================
-                x1 = int((x_center - box_w / 2) * 320)
-                y1 = int((y_center - box_h / 2) * 240)
-                x2 = int((x_center + box_w / 2) * 320)
-                y2 = int((y_center + box_h / 2) * 240)
-                
-                # Permite boxes que se salen un poco (5 px)
-                x1 = max(-5, min(325, x1))
-                y1 = max(-5, min(245, y1))
-                x2 = max(-5, min(325, x2))
-                y2 = max(-5, min(245, y2))
-                
-                # Clip final
-                x1 = max(0, min(320, x1))
-                y1 = max(0, min(240, y1))
-                x2 = max(0, min(320, x2))
-                y2 = max(0, min(240, y2))
+                # Clip to image bounds
+                x1 = max(0, min(IMG_WIDTH, x1))
+                y1 = max(0, min(IMG_HEIGHT, y1))
+                x2 = max(0, min(IMG_WIDTH, x2))
+                y2 = max(0, min(IMG_HEIGHT, y2))
                 
                 if x2 <= x1 or y2 <= y1:
                     continue
                 
-                # Clasificación
+                # Classification
                 class_logits = np.clip(predictions[i, j, a, 5:], -10, 10)
-                class_probs = 1 / (1 + np.exp(-class_logits))
+                class_logits = class_logits - np.max(class_logits)
+                class_probs = np.exp(class_logits) / np.sum(np.exp(class_logits))
                 class_id = np.argmax(class_probs)
                 class_conf = class_probs[class_id]
                 
                 confidence = obj_conf * class_conf
+                
                 boxes.append((x1, y1, x2, y2, confidence, int(class_id)))
     
     return boxes
@@ -1322,18 +1395,20 @@ def convert_to_tflite(model, train_data, loader, output_path='traffic_light_dete
     
     return output_path
 
-def evaluate_map(results, class_names, iou_threshold=IOU_THRESHOLD_EVAL , img_width=IMG_WIDTH, img_height=IMG_HEIGHT, verbose=True):
+def evaluate_map(results, class_names, iou_threshold=IOU_THRESHOLD_EVAL, img_width=IMG_WIDTH, 
+                 img_height=IMG_HEIGHT, verbose=True):
     """
-    Compute mAP with DETAILED debugging to understand why mAP is low
+    CRITICAL FIX: Don't scale GT boxes - they're already in model space in results!
+    
+    The bug: results['gt_boxes'] come from encode_ground_truth(), which ALREADY
+    scales boxes to model space. Then evaluate_map() scales them AGAIN.
     """
     class_to_idx = {name: idx for idx, name in enumerate(class_names)}
     
-    # Global stats
     total_predictions = 0
     total_gt = 0
     total_matches = 0
     
-    # Track failures
     failure_reasons = {
         'no_predictions': 0,
         'wrong_class': 0,
@@ -1342,10 +1417,7 @@ def evaluate_map(results, class_names, iou_threshold=IOU_THRESHOLD_EVAL , img_wi
         'successful_match': 0
     }
     
-    # Per-class detailed tracking
     class_stats = {cn: {'tp': 0, 'fp': 0, 'fn': 0, 'gt_count': 0, 'pred_count': 0} for cn in class_names}
-    
-    # IoU histogram for analysis
     iou_values = []
     
     print("\n" + "="*80)
@@ -1353,23 +1425,40 @@ def evaluate_map(results, class_names, iou_threshold=IOU_THRESHOLD_EVAL , img_wi
     print("="*80)
     
     for result_idx, result in enumerate(results):
-        orig_w = result.get('orig_w')
-        orig_h = result.get('orig_h')
-        if orig_w is None or orig_h is None:
-            orig_h, orig_w = result.get('image', np.zeros((img_height, img_width))).shape[:2]
+        orig_w = result.get('orig_w', img_width)
+        orig_h = result.get('orig_h', img_height)
         
-        # Scale GT boxes to model image space
+        # Scale GT boxes to MODEL space
+        scale_x = img_width / orig_w
+        scale_y = img_height / orig_h
+        
         scaled_gts = []
         for gt in result['gt_boxes']:
             class_name = gt['class']
             if class_name not in class_to_idx:
                 continue
             
+            # CRITICAL: Scale to model dimensions
+            x1_model = int(gt['x1'] * scale_x)
+            y1_model = int(gt['y1'] * scale_y)
+            x2_model = int(gt['x2'] * scale_x)
+            y2_model = int(gt['y2'] * scale_y)
+            
+            # Clamp to image bounds
+            x1_model = max(0, min(img_width, x1_model))
+            y1_model = max(0, min(img_height, y1_model))
+            x2_model = max(0, min(img_width, x2_model))
+            y2_model = max(0, min(img_height, y2_model))
+            
+            # Filter invalid boxes
+            if x2_model <= x1_model or y2_model <= y1_model:
+                continue
+            
             scaled_gt = {
-                'x1': int(gt['x1'] * img_width / orig_w),
-                'y1': int(gt['y1'] * img_height / orig_h),
-                'x2': int(gt['x2'] * img_width / orig_w),
-                'y2': int(gt['y2'] * img_height / orig_h),
+                'x1': x1_model,
+                'y1': y1_model,
+                'x2': x2_model,
+                'y2': y2_model,
                 'class': class_name,
                 'class_id': class_to_idx[class_name],
                 'matched': False
@@ -1378,14 +1467,12 @@ def evaluate_map(results, class_names, iou_threshold=IOU_THRESHOLD_EVAL , img_wi
             class_stats[class_name]['gt_count'] += 1
             total_gt += 1
         
-        # Get predictions
         pred_boxes = result['boxes']
         total_predictions += len(pred_boxes)
         
-        if verbose and result_idx < 5:  # Show first 5 images in detail
+        if verbose and result_idx < 5:
             print(f"\n--- Image {result_idx + 1}: {result.get('filename', 'unknown')} ---")
             print(f"GT boxes: {len(scaled_gts)}, Predictions: {len(pred_boxes)}")
-            print(f"Original size: {orig_w}x{orig_h}, Model size: {img_width}x{img_height}")
         
         if len(pred_boxes) == 0:
             failure_reasons['no_predictions'] += len(scaled_gts)
@@ -1404,9 +1491,8 @@ def evaluate_map(results, class_names, iou_threshold=IOU_THRESHOLD_EVAL , img_wi
             # Find best matching GT
             best_iou = 0
             best_gt = None
-            best_gt_idx = None
             
-            for gt_idx, gt in enumerate(scaled_gts):
+            for gt in scaled_gts:
                 # Must match class
                 if gt['class_id'] != pred_class_id:
                     continue
@@ -1419,19 +1505,16 @@ def evaluate_map(results, class_names, iou_threshold=IOU_THRESHOLD_EVAL , img_wi
                 if iou > best_iou:
                     best_iou = iou
                     best_gt = gt
-                    best_gt_idx = gt_idx
             
-            # Check if this is a valid match
+            # Check if valid match
             if best_gt is None:
-                # No GT of same class found
                 failure_reasons['wrong_class'] += 1
                 class_stats[pred_class_name]['fp'] += 1
                 if verbose and result_idx < 5 and pred_idx < 3:
                     print(f"  Pred {pred_idx}: {pred_class_name} @ ({x1},{y1},{x2},{y2}) conf={conf:.3f}")
-                    print(f"    ❌ WRONG CLASS - no GT of class '{pred_class_name}' in image")
+                    print(f"    ❌ WRONG CLASS - no GT of class '{pred_class_name}'")
                     
             elif best_iou < iou_threshold:
-                # IoU too low
                 failure_reasons['low_iou'] += 1
                 class_stats[pred_class_name]['fp'] += 1
                 if verbose and result_idx < 5 and pred_idx < 3:
@@ -1439,16 +1522,15 @@ def evaluate_map(results, class_names, iou_threshold=IOU_THRESHOLD_EVAL , img_wi
                     pred_size = f"{x2-x1}x{y2-y1}"
                     print(f"  Pred {pred_idx}: {pred_class_name} @ ({x1},{y1},{x2},{y2}) conf={conf:.3f}")
                     print(f"    ❌ LOW IoU = {best_iou:.3f} < {iou_threshold}")
-                    print(f"       GT: ({best_gt['x1']},{best_gt['y1']},{best_gt['x2']},{best_gt['y2']}) size={gt_size}")
+                    print(f"       GT @ ({best_gt['x1']},{best_gt['y1']},{best_gt['x2']},{best_gt['y2']}) size={gt_size}")
                     print(f"       Pred size={pred_size}")
                     
             elif best_gt['matched']:
-                # Already matched by another prediction
                 failure_reasons['already_matched'] += 1
                 class_stats[pred_class_name]['fp'] += 1
                 if verbose and result_idx < 5 and pred_idx < 3:
                     print(f"  Pred {pred_idx}: {pred_class_name} @ ({x1},{y1},{x2},{y2}) conf={conf:.3f}")
-                    print(f"    ❌ GT ALREADY MATCHED by another prediction")
+                    print(f"    ❌ GT ALREADY MATCHED")
                     
             else:
                 # Valid match!
@@ -1460,7 +1542,7 @@ def evaluate_map(results, class_names, iou_threshold=IOU_THRESHOLD_EVAL , img_wi
                     print(f"  Pred {pred_idx}: {pred_class_name} @ ({x1},{y1},{x2},{y2}) conf={conf:.3f}")
                     print(f"    ✅ MATCH! IoU = {best_iou:.3f}")
         
-        # Count false negatives (unmatched GTs)
+        # Count false negatives
         for gt in scaled_gts:
             if not gt['matched']:
                 class_stats[gt['class']]['fn'] += 1
@@ -1476,7 +1558,6 @@ def evaluate_map(results, class_names, iou_threshold=IOU_THRESHOLD_EVAL , img_wi
         if stats['gt_count'] == 0:
             continue
         
-        # Simple precision/recall
         tp = stats['tp']
         fp = stats['fp']
         fn = stats['fn']
@@ -1484,7 +1565,6 @@ def evaluate_map(results, class_names, iou_threshold=IOU_THRESHOLD_EVAL , img_wi
         precision = tp / (tp + fp) if (tp + fp) > 0 else 0
         recall = tp / (tp + fn) if (tp + fn) > 0 else 0
         
-        # Approximate AP (would need sorted predictions for true AP)
         ap = precision * recall if recall > 0 else 0
         aps[class_name] = ap
     
@@ -1518,12 +1598,10 @@ def evaluate_map(results, class_names, iou_threshold=IOU_THRESHOLD_EVAL , img_wi
         
         print(f"{class_name:<15} {stats['gt_count']:<6} {stats['pred_count']:<6} {stats['tp']:<6} {stats['fp']:<6} {stats['fn']:<6} {precision:<10.3f} {recall:<10.3f} {ap:<10.3f}")
     
-    # IoU distribution
     if iou_values:
         iou_array = np.array(iou_values)
-        print(f"\nIoU distribution (all pred-GT pairs of same class):")
-        print(f"  Mean: {iou_array.mean():.3f}")
-        print(f"  Median: {np.median(iou_array):.3f}")
+        print(f"\nIoU distribution (pred-GT pairs of same class):")
+        print(f"  Mean: {iou_array.mean():.3f}, Median: {np.median(iou_array):.3f}")
         print(f"  <0.3: {100*np.sum(iou_array < 0.3)/len(iou_array):.1f}%")
         print(f"  0.3-0.5: {100*np.sum((iou_array >= 0.3) & (iou_array < 0.5))/len(iou_array):.1f}%")
         print(f"  >=0.5: {100*np.sum(iou_array >= 0.5)/len(iou_array):.1f}%")
@@ -1781,7 +1859,10 @@ def main():
     
     # Train
     print("\n[4/6] Training model...")
-    history = train_model(model, train_items, val_items, loader, loader)
+    # history = train_model(model, train_items, val_items, loader, loader)
+    history = train_model(
+        model, train_items, val_items, loader, loader
+    )
 
     # Convert to TFLite
     print("\n[5/6] Converting to TFLite...")

@@ -12,8 +12,8 @@ import random
 import pandas as pd
 
 # Paths - CHANGE THESE IF NEEDED
-KERAS_MODEL = "best_detection_model.h5"
-TFLITE_MODEL = "tflite_models/model_float32.tflite"
+KERAS_MODEL = "best_ssd_frozen.h5"
+TFLITE_MODEL = "traffic_light_detector_int8_hybrid.tflite"
 DATASET_ROOT = "LISA Traffic Light Dataset"
 ANNOTATIONS_ROOT = os.path.join(DATASET_ROOT, "Annotations", "Annotations")
 
@@ -42,7 +42,7 @@ def load_test_images(num_samples=30):
         if not os.path.exists(seq_path):
             continue
             
-        csv_path = os.path.join(seq_path, "frameAnnotationsBULB.csv")
+        csv_path = os.path.join(seq_path, "frameAnnotationsBOX.csv")
         if not os.path.exists(csv_path):
             continue
         

@@ -3,12 +3,11 @@
 #define ANCHORS_H
 
 #define GRID_SIZE 16
-#define NUM_ANCHORS 4
+#define NUM_ANCHORS 3
 static const float ANCHORS[NUM_ANCHORS][2] = {
-  {0.003929f, 0.005383f},
-  {0.007824f, 0.011130f},
-  {0.012528f, 0.017553f},
-  {0.019091f, 0.026907f},
+  {0.012985f, 0.028722f},
+  {0.027230f, 0.058234f},
+  {0.040226f, 0.089571f},
 };
 
 #endif // ANCHORS_H
